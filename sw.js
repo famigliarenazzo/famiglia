@@ -1,7 +1,7 @@
 /* Service worker del portale di famiglia.
    Mette in cache solo l'involucro dell'app (HTML, CSS, icone).
    I dati passano sempre dalla rete: mai in cache. */
-var VERSION = "famiglia-v27";
+var VERSION = "famiglia-v28";
 var SHELL = [
   "./",
   "./index.html",
@@ -12,6 +12,7 @@ var SHELL = [
   "./scanner.html",
   "./viaggi.html",
   "./allenamento.html",
+  "./energia.html",
   "./documenti.html",
   "./firma.html",
   "./salva.html",
@@ -25,6 +26,7 @@ var SHELL = [
   "./viaggi.js",
   "./allenamento.js",
   "./diario.js",
+  "./energia.js",
   "./manifest.webmanifest",
   "./icon-192.png",
   "./icon-mask-512.png",

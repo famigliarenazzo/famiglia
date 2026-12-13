@@ -15,6 +15,8 @@ solo da te e da tua moglie, sincronizzato fra i due telefoni.
 - **L'allenamento** · il diario di ogni giorno (cosa mangi, cosa bruci,
   quanto pesi), le schede di casa un esercizio alla volta, e il grafico
   di come va
+- **L'energia di casa** · quanto produce il fotovoltaico, quanto consuma
+  la casa, dove vanno i kWh e quanto costa la bolletta, mese per mese
 
 Tutto gratuito: il sito su hosting statico, i dati su Supabase (piano gratuito).
 
@@ -32,6 +34,7 @@ scanner.html          quinto strumento, lo scanner
 documenti.html        sesto strumento, i documenti di casa
 viaggi.html/.js       settimo strumento, il diario di viaggio
 allenamento.html/.js  ottavo strumento, gli allenamenti
+energia.html/.js      nono strumento, l'energia di casa
 diario.js             il diario della giornata e l'andamento, dentro l'allenamento
 estratto.js           il lettore di estratti conto
 bordi.js              trova i bordi del foglio nelle foto
@@ -77,6 +80,9 @@ Su supabase.com, nel tuo progetto, apri **SQL Editor** ed esegui i tre file
 11. `database/schema11.sql` · il diario della giornata: i pasti, le
     attivita' con le calorie, e il totale di ogni giorno. Non tocca
     niente di quello che c'e' gia'
+12. `database/schema12.sql` · l'energia di casa: i 23 dispositivi
+    misurati, gia' divisi per categoria, e i mesi. Non tocca niente
+    di quello che c'e' gia'
 
 ### 2. Chi può entrare
 
@@ -665,6 +671,76 @@ alto resta scelta sul telefono, cosi' non devi sceglierla ogni volta.
 **E il portale te lo dice.** Sulla card non c'e' il numero degli
 allenamenti, che non serve a nessuno: c'e' «3 giorni fa». Dopo una
 settimana diventa rosso.
+
+---
+
+### L'energia di casa
+
+Il nono strumento. Si comincia il **1° gennaio 2027**, e da li' ogni mese
+si aggiungono tre cose: il report del fotovoltaico, i consumi dei
+dispositivi, la bolletta.
+
+**Il report del fotovoltaico.** E' il file che scarichi dall'app
+dell'inverter, Excel o CSV. Lo scegli con **☀️ Report FV** e i mesi
+compaiono in un'anteprima: spunti quelli da salvare, e un mese gia'
+presente viene aggiornato. Va bene il report annuale (una riga per
+mese) e anche quello mensile (una riga per giorno: i giorni li somma
+lui). Salva solo i numeri del fotovoltaico: dispositivi e bolletta di
+quel mese restano come sono.
+
+Una stranezza da sapere: il file dell'inverter dichiara dentro di se'
+un'area sbagliata, che parte dalla quarta riga. Excel non se ne accorge,
+ma un programma che si fida perde le intestazioni e gennaio. Qui l'area
+viene ricalcolata dalle celle vere, quindi gennaio c'e'.
+
+**I dispositivi.** Con **＋ Carica il mese** si apre la scheda del mese,
+con un campo in kWh per ognuno dei 23 dispositivi, gia' divisi per
+categoria. Se l'app delle prese ti da' un elenco, **Incolla un elenco**
+riempie i campi da solo: una riga per dispositivo, col nome e il numero
+(«Frigorifero 28,4»). Riconosce anche i nomi come li dici tu: «clima
+taverna» e' il condizionatore della taverna, «frigo» il frigorifero.
+Quello che non riconosce te lo dice, invece di metterlo a caso.
+
+**La torta.** Quattro fette:
+
+- **Riscaldamento / raffreddamento** · tutti i condizionatori e tutte le
+  serpentine
+- **Acqua calda** · il boiler
+- **Elettrodomestici** · tutti gli altri dispositivi misurati
+- **Altro** · quello che avanza
+
+«Altro» non si misura: e' il consumo totale della casa (dal report
+dell'inverter, sole + rete) meno la somma dei dispositivi. Dentro ci
+sono luci, VMC, induzione, domotica, antifurto. Mentre scrivi i kWh, in
+cima alla scheda vedi le quattro fette che si aggiornano: se «Altro»
+diventa negativo vuol dire che le prese sommano piu' della casa intera,
+e quasi sempre e' un numero scritto male.
+
+Un mese entra nella torta solo se ha **sia i dispositivi sia il report**:
+senza il totale non si puo' sapere quanto e' «Altro», e senza i
+dispositivi finirebbe tutto li'. Per questo i mesi di prima del lancio,
+se carichi il report del 2026, compaiono nei numeri del fotovoltaico ma
+non nella torta.
+
+**La bolletta.** Scegli il PDF: se ci riesce, legge da solo importo,
+kWh e periodo (e te lo dice, perche' vanno controllati). Il PDF sta
+nell'**archivio privato**, come i referti. Da li' calcola il costo vero
+di un kWh, tutto compreso, e una stima di quanto ti ha fatto
+risparmiare il sole: i kWh arrivati dal fotovoltaico, pagati a quel
+prezzo, mese per mese.
+
+**Le tre viste.** *Mese* ha in cima il pannello «Gestione energia»,
+disegnato come nell'app dell'inverter, poi la torta, i dispositivi dal
+piu' goloso e la bolletta. *Anno* aggiunge i grafici mese per mese e la
+tabella con tutte le statistiche. *Dal lancio* somma tutto, con una
+tabella anno per anno e una mese per mese. Toccando una riga la apri.
+
+**I dispositivi cambiano.** Da **🔌 Dispositivi** rinomini, cambi
+categoria, aggiungi una presa nuova, o ne metti in pausa una (resta
+nello storico ma sparisce dai campi da riempire).
+
+**E il portale te lo dice:** «☀️ 22% dal sole · Dic», quanto del
+consumo dell'ultimo mese e' arrivato dal tetto.
 
 ---
 
