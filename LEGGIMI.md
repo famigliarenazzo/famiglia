@@ -83,6 +83,9 @@ Su supabase.com, nel tuo progetto, apri **SQL Editor** ed esegui i tre file
 12. `database/schema12.sql` · l'energia di casa: i 23 dispositivi
     misurati, gia' divisi per categoria, e i mesi. Non tocca niente
     di quello che c'e' gia'
+13. `database/schema13.sql` · l'archivio delle bollette della luce.
+    Aggiunge solo una tabella: i dati che ci sono gia' non vengono
+    ne' modificati ne' cancellati
 
 ### 2. Chi può entrare
 
@@ -741,6 +744,46 @@ nello storico ma sparisce dai campi da riempire).
 
 **E il portale te lo dice:** «☀️ 22% dal sole · Dic», quanto del
 consumo dell'ultimo mese e' arrivato dal tetto.
+
+### Energia: tutto in blocco, e la spesa
+
+In cima alla pagina ci sono tre pulsanti grandi: **Carica i report**,
+**Carica le bollette**, **Consumi del mese**.
+
+**I report, tanti insieme.** Puoi scegliere piu' file in una volta: ogni
+mese finisce al suo posto. Se lo stesso mese compare in due file (il
+report dell'anno e quello del mese) tiene il piu' completo, e te lo
+segnala con «in più file».
+
+**Le bollette, tutte insieme.** Scegli tutti i PDF, anche anni interi.
+Di ognuno legge periodo, importo, kWh e fornitore, e te li mostra in una
+tabella dove puoi correggerli prima di salvare. Riconosce le formule
+piu' comuni: «Periodo di fatturazione dal 01/11/2026 al 31/12/2026»,
+«dal 1 novembre 2026 al 31 dicembre 2026», «Fornitura di marzo 2026»,
+«novembre - dicembre 2026».
+
+- una bolletta gia' caricata (stesso file, o stesso periodo e stesso
+  importo) viene riconosciuta e lasciata senza spunta
+- un PDF scansionato non ha testo da leggere: la riga resta da
+  completare, e la scrivi tu
+- senza periodo e importo non si salva: sono i due dati che servono
+
+**Una bolletta non e' un mese.** Ogni bolletta ha il suo periodo, e la
+spesa viene divisa fra i mesi che copre, giorno per giorno: una
+bimestrale va meta' in un mese e meta' nell'altro, una dal 15 gennaio al
+14 febbraio quasi meta' e meta'. Cosi' la spesa di un mese e' sempre la
+sua, anche quando il fornitore cambia il ritmo delle bollette.
+
+**La vista Spesa.** Quattro numeri in cima: il totale, gli ultimi 12 mesi
+(con il confronto coi 12 prima), l'anno in corso contro gli stessi mesi
+dell'anno prima, e il costo vero del kWh, tutto compreso. Poi due grafici:
+le barre anno per anno (gli anni a meta' sono piu' chiari, e sotto c'e'
+la media al mese per confrontarli onestamente) e una linea per anno sui
+dodici mesi, per vedere quale inverno e' costato di piu'. Sotto, la
+tabella anni per mesi e l'archivio delle bollette, ognuna con il suo PDF.
+
+Se una bolletta non dice i kWh, il costo del kWh di quel mese si calcola
+col prelievo dalla rete letto dall'inverter.
 
 ---
 

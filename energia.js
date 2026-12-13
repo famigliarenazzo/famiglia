@@ -35,6 +35,8 @@ var PV_KEYS = ["pv_yield", "pv_inverter", "pv_self", "pv_export", "grid_import",
 
 var rows = [];        // energy_months, ordinati per mese
 var devs = [];        // energy_devices
+var bills = [];       // energy_bills
+var billAlloc = {};   // "2026-11" → la parte di bollette che cade in quel mese
 var view = "mese";
 var curMonth = null;  // "2027-01"
 var curYear = null;
@@ -105,10 +107,47 @@ function catsOf(r) {
   return c;
 }
 
-function agg(list) {
+/* Una bolletta copre un periodo, non un mese: la divido fra i mesi
+   che tocca, in proporzione ai giorni. Una bimestrale dal 1/11 al 31/12
+   va metà a novembre e metà a dicembre; una dal 15/1 al 14/2 quasi
+   metà e metà. Così la spesa di un mese è sempre la sua. */
+function dayNum(d) { var p = String(d).slice(0, 10).split("-"); return Date.UTC(+p[0], +p[1] - 1, +p[2]) / 86400000; }
+function computeAlloc() {
+  billAlloc = {};
+  bills.forEach(function (b) {
+    var a0 = dayNum(b.period_from), a1 = dayNum(b.period_to), tot = a1 - a0 + 1;
+    if (!(tot > 0)) return;
+    var eur = num(b.amount_eur) || 0, kwh = num(b.kwh);
+    for (var k = mKey(b.period_from); k <= mKey(b.period_to); k = mAdd(k, 1)) {
+      var m0 = dayNum(k + "-01"), m1 = dayNum(mAdd(k, 1) + "-01") - 1;
+      var days = Math.min(a1, m1) - Math.max(a0, m0) + 1;
+      if (days <= 0) continue;
+      var f = days / tot, x = billAlloc[k] || (billAlloc[k] = { eur: 0, eurK: 0, kwh: 0, eurNoK: 0, ids: [], days: 0 });
+      x.eur += eur * f; x.ids.push(b.id); x.days += days;
+      if (kwh != null) { x.eurK += eur * f; x.kwh += kwh * f; } else x.eurNoK += eur * f;
+    }
+  });
+}
+/* il prezzo del kWh di un mese: dai kWh fatturati se ci sono, altrimenti
+   dal prelievo dalla rete letto dall'inverter */
+function priceOf(k) {
+  var a = billAlloc[k]; if (!a) return null;
+  if (a.kwh > 0 && !a.eurNoK) return a.eurK / a.kwh;
+  var r = rowOf(k), imp = r ? num(r.grid_import) : null;
+  if (a.kwh > 0 && imp) return a.eur / (a.kwh + imp * a.eurNoK / a.eur);
+  if (a.kwh > 0) return a.eurK / a.kwh;
+  return imp ? a.eur / imp : null;
+}
+function monthsOfYear(y) { var o = []; for (var m = 1; m <= 12; m++) o.push(y + "-" + String(m).padStart(2, "0")); return o; }
+
+/* I conti di un periodo. list sono i mesi con i dati dell'inverter e dei
+   dispositivi; keys sono i mesi da guardare per le bollette (che possono
+   esserci anche dove il report manca). */
+function agg(list, keys) {
+  keys = keys || list.map(function (r) { return mKey(r.month); });
   var s = { n: list.length, has: {}, cat: { clima: 0, acqua: 0, elettro: 0, altro: 0 },
     catBase: 0, nComplete: 0, over: [], dev: {}, fv: 0, fvBase: 0,
-    billEur: 0, billKwh: 0, billGrid: 0, nBill: 0, saved: 0, nSaved: 0 };
+    billEur: 0, billKwh: 0, nBill: 0, pEur: 0, pKwh: 0, saved: 0, nSaved: 0, keys: keys };
   PV_KEYS.forEach(function (k) { s[k] = 0; });
   list.forEach(function (r) {
     PV_KEYS.forEach(function (k) {
@@ -133,21 +172,19 @@ function agg(list) {
       s.catBase += Math.max(cons, tracked);
       s.nComplete++;
     }
-    var be = num(r.bill_eur);
-    if (be != null) {
-      s.billEur += be; s.nBill++;
-      var bk = num(r.bill_kwh);
-      if (bk != null) s.billKwh += bk; else if (imp != null) s.billGrid += imp;
-      /* il risparmio si calcola mese per mese, ognuno col prezzo della
-         sua bolletta: un prezzo solo per tutto l'anno sarebbe sbagliato */
-      var kb = bk != null ? bk : imp;
-      if (kb && cons != null && imp != null) { s.saved += Math.max(0, cons - imp) * be / kb; s.nSaved++; }
-    }
+  });
+  keys.forEach(function (k) {
+    var a = billAlloc[k]; if (!a) return;
+    s.billEur += a.eur; s.billKwh += a.kwh; s.nBill++;
+    var pr = priceOf(k);
+    if (pr) { s.pEur += a.eur; s.pKwh += a.eur / pr; }
+    /* il risparmio si calcola mese per mese, ognuno col prezzo della
+       sua bolletta: un prezzo solo per tutto l'anno sarebbe sbagliato */
+    var r = rowOf(k), cons = r ? num(r.consumption) : null, imp = r ? num(r.grid_import) : null;
+    if (pr && cons != null && imp != null) { s.saved += Math.max(0, cons - imp) * pr; s.nSaved++; }
   });
   PV_KEYS.forEach(function (k) { if (!s.has[k]) s[k] = null; });
-  /* il costo medio del kWh preso dalla rete */
-  var kwhB = s.billKwh + s.billGrid;
-  s.eurKwh = s.nBill && kwhB ? s.billEur / kwhB : null;
+  s.eurKwh = s.pKwh ? s.pEur / s.pKwh : null;
   return s;
 }
 
@@ -291,24 +328,36 @@ function devPane(s) {
   return h + '</div>';
 }
 
-function billPane(r, s) {
+function billsIn(keys) {
+  var set = {};
+  keys.forEach(function (k) { (billAlloc[k] || { ids: [] }).ids.forEach(function (id) { set[id] = 1; }); });
+  return bills.filter(function (b) { return set[b.id]; });
+}
+function billPane(s, mese) {
   var h = '<div class="pane"><h3>🧾 La bolletta</h3>';
-  if (!s.nBill) return h + '<p class="lead" style="margin:0">Nessuna bolletta per questo periodo.</p></div>';
+  if (!s.nBill) return h + '<p class="lead" style="margin:0">Nessuna bolletta copre questo periodo. <a href="#" data-bulk="1" style="color:var(--rust);font-weight:700">Carica le bollette</a></p></div>';
   var risp = s.nSaved ? s.saved : null;
   h += '<div class="bill">'
-    + '<div><div class="k">Importo</div><div class="v">' + fmtEur(s.billEur) + '</div></div>'
-    + '<div><div class="k">kWh fatturati</div><div class="v">' + fk(s.billKwh || s.billGrid) + '</div></div>'
+    + '<div><div class="k">Spesa' + (mese ? ' del mese' : '') + '</div><div class="v">' + fmtEur(s.billEur) + '</div></div>'
+    + '<div><div class="k">kWh fatturati</div><div class="v">' + (s.billKwh ? fk(s.billKwh) : '—') + '</div></div>'
     + '<div><div class="k">Costo per kWh</div><div class="v">' + (s.eurKwh != null ? fk(s.eurKwh, 3) + ' €' : "—") + '</div></div>'
     + '<div><div class="k">Risparmiati dal sole ≈</div><div class="v">' + (risp != null ? fmtEur(risp) : "—") + '</div></div>'
     + '</div>';
-  if (r) {
-    var per = r.bill_from && r.bill_to ? 'Periodo dal ' + fmtD(r.bill_from) + ' al ' + fmtD(r.bill_to) + '. ' : '';
-    h += '<div class="infobox">' + per + 'Il costo per kWh è tutto compreso (quote fisse, oneri, IVA) diviso per i kWh fatturati. '
-      + 'Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati a quel prezzo.'
-      + (r.bill_path ? ' <a href="#" id="billOpen" style="color:var(--rust);font-weight:700">Apri il PDF</a>' : '') + '</div>';
+  if (mese) {
+    var bs = billsIn([mese]);
+    h += '<div class="blist">' + bs.map(function (b) {
+      var a = billAlloc[mese], tot = dayNum(b.period_to) - dayNum(b.period_from) + 1;
+      var whole = mKey(b.period_from) === mese && mKey(b.period_to) === mese;
+      return '<div class="bl"><span><b>' + fmtD(b.period_from) + ' → ' + fmtD(b.period_to) + '</b>'
+        + (b.supplier ? ' · ' + esc(b.supplier) : '') + '<small>' + fmtEur(num(b.amount_eur))
+        + (whole ? '' : ' in tutto, ' + tot + ' giorni: a questo mese va la parte dei suoi giorni') + '</small></span>'
+        + (b.path ? '<button class="btn-ghost" data-bill-open="' + b.id + '">Apri</button>' : '')
+        + '<button class="btn-ghost" data-bill-edit="' + b.id + '">Modifica</button></div>';
+    }).join("") + '</div>';
+    h += '<div class="infobox">Il costo per kWh è tutto compreso (quote fisse, oneri, IVA) diviso per i kWh fatturati. Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati a quel prezzo.</div>';
   } else {
-    h += '<div class="infobox">' + s.nBill + (s.nBill === 1 ? ' bolletta' : ' bollette') + ' nel periodo. Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati al prezzo della bolletta di quel mese'
-      + (s.nSaved < s.n ? ' (solo i ' + s.nSaved + ' mesi con la bolletta)' : '') + '.</div>';
+    h += '<div class="infobox">' + s.nBill + (s.nBill === 1 ? ' mese coperto' : ' mesi coperti') + ' dalle bollette. Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati al prezzo di ogni mese'
+      + (s.nSaved < s.nBill ? ' (solo i ' + s.nSaved + ' mesi che hanno anche il report)' : '') + '. Il dettaglio della spesa è nella vista <a href="#" data-view="spesa" style="color:var(--rust);font-weight:700">Spesa</a>.</div>';
   }
   return h + '</div>';
 }
@@ -414,7 +463,7 @@ function tablePane(titolo, items, totS) {
    le viste
    --------------------------------------------------------------- */
 function bounds() {
-  var ks = rows.map(function (r) { return mKey(r.month); });
+  var ks = rows.map(function (r) { return mKey(r.month); }).concat(Object.keys(billAlloc)).sort();
   var lo = ks.length ? ks[0] : LANCIO, hi = ks.length ? ks[ks.length - 1] : thisMonth();
   if (LANCIO < lo) lo = LANCIO;
   if (thisMonth() > hi) hi = thisMonth();
@@ -435,7 +484,7 @@ function renderPer() {
   if (view === "mese") {
     var opts = "";
     for (var k = b[1]; k >= b[0]; k = mAdd(k, -1)) {
-      opts += '<option value="' + k + '"' + (k === curMonth ? " selected" : "") + '>' + mLong(k) + (rowOf(k) ? "" : " · vuoto") + '</option>';
+      opts += '<option value="' + k + '"' + (k === curMonth ? " selected" : "") + '>' + mLong(k) + (rowOf(k) || billAlloc[k] ? "" : " · vuoto") + '</option>';
     }
     h = '<button class="ar" id="pPrev"' + (curMonth <= b[0] ? " disabled" : "") + '>' + ARR_L + '</button>'
       + '<div class="lab">' + mLab(curMonth) + ' <span class="tri"></span><select id="pSel">' + opts + '</select></div>'
@@ -447,6 +496,9 @@ function renderPer() {
       + ys.map(function (y) { return '<option' + (y === curYear ? " selected" : "") + '>' + y + '</option>'; }).join("")
       + '</select></div>'
       + '<button class="ar" id="pNext"' + (curYear >= ys[0] ? " disabled" : "") + '>' + ARR_R + '</button>';
+  } else if (view === "spesa") {
+    var bk = Object.keys(billAlloc).sort();
+    h = '<span></span><div class="lab">' + (bk.length ? 'Da ' + mLab(bk[0]) + ' a ' + mLab(bk[bk.length - 1]) : 'La spesa') + '</div><span></span>';
   } else {
     var first = rows.length ? mKey(rows[0].month) : LANCIO;
     h = '<span></span><div class="lab">Da ' + mLab(first) + ' a oggi</div><span></span>';
@@ -473,56 +525,60 @@ function render() {
   var h = "";
   if (view === "mese") {
     var r = rowOf(curMonth);
-    if (!r) {
+    if (!r && !billAlloc[curMonth]) {
       h = '<div class="pane"><div class="empty" style="padding:40px 10px"><div class="emo">🔌</div><h3>' + mLong(curMonth) + ' è ancora vuoto</h3>'
         + '<p style="color:var(--ink-soft)">Carica il report del fotovoltaico, i consumi dei dispositivi e la bolletta.'
         + (curMonth < LANCIO ? ' Per i mesi prima del lancio basta il report: la torta comincia da gennaio 2027.' : '') + '</p>'
         + '<button class="btn" data-open="' + curMonth + '">＋ Carica ' + mLong(curMonth).toLowerCase() + '</button></div></div>';
     } else {
-      var s = agg([r]);
+      var s = agg(r ? [r] : [], [curMonth]);
       h = sumBoxes(s) + gePanel(s)
         + '<div class="two">' + piePane(s, 1) + devPane(s) + '</div>'
-        + billPane(r, s)
-        + (r.notes ? '<div class="pane"><h3>Note</h3><p style="font-size:14px;line-height:1.6;white-space:pre-wrap">' + esc(r.notes) + '</p></div>' : '')
+        + billPane(s, curMonth)
+        + (r && r.notes ? '<div class="pane"><h3>Note</h3><p style="font-size:14px;line-height:1.6;white-space:pre-wrap">' + esc(r.notes) + '</p></div>' : '')
         + '<div style="text-align:center"><button class="btn-ghost" data-open="' + curMonth + '">✏️ Modifica ' + mLong(curMonth).toLowerCase() + '</button></div>';
     }
   } else if (view === "anno") {
     var ym = rows.filter(function (r) { return mKey(r.month).slice(0, 4) === String(curYear); });
-    if (!ym.length) {
+    var yk = monthsOfYear(curYear);
+    if (!ym.length && !yk.some(function (k) { return billAlloc[k]; })) {
       h = '<div class="pane"><div class="empty" style="padding:40px 10px"><div class="emo">📅</div><h3>Nessun dato nel ' + curYear + '</h3>'
         + '<p style="color:var(--ink-soft)">Quando carichi il primo mese, qui compare l\'anno intero.</p></div></div>';
     } else {
-      var sa = agg(ym);
-      var items = [];
-      for (var m = 1; m <= 12; m++) {
-        var k = curYear + "-" + String(m).padStart(2, "0"), rr = rowOf(k);
-        items.push({ lab: MESI_BREVI[m], go: "m:" + k, s: agg(rr ? [rr] : []), has: !!rr });
-      }
+      var sa = agg(ym, yk);
+      var items = yk.map(function (k) {
+        var rr = rowOf(k);
+        return { lab: MESI_BREVI[+k.slice(5)], go: "m:" + k, s: agg(rr ? [rr] : [], [k]), has: !!rr || !!billAlloc[k] };
+      });
       h = sumBoxes(sa) + gePanel(sa, "Gestione energia · " + curYear)
         + '<div class="two">' + piePane(sa, ym.length) + devPane(sa) + '</div>'
         + chartsPane(items)
         + tablePane("Mese per mese", items.filter(function (i) { return i.has; }), sa)
-        + billPane(null, sa);
+        + billPane(sa);
     }
+  } else if (view === "spesa") {
+    h = spesaView();
   } else {
     if (!rows.length) {
       h = '<div class="pane"><div class="empty" style="padding:40px 10px"><div class="emo">☀️</div><h3>Si parte il 1° gennaio 2027</h3>'
         + '<p style="color:var(--ink-soft)">Da quel giorno ogni mese si somma qui: quanto ha prodotto il tetto, quanto ha consumato la casa, e dove sono andati i kWh.</p></div></div>';
     } else {
-      var st = agg(rows);
+      var first = mKey(rows[0].month);
+      var allK = Object.keys(billAlloc).filter(function (k) { return k >= first; });
+      var st = agg(rows, allK);
       var ys = years().slice().reverse().filter(function (y) {
         return rows.some(function (r) { return mKey(r.month).slice(0, 4) === String(y); });
       });
       var yItems = ys.map(function (y) {
-        return { lab: String(y), go: "y:" + y, s: agg(rows.filter(function (r) { return mKey(r.month).slice(0, 4) === String(y); })) };
+        return { lab: String(y), go: "y:" + y, s: agg(rows.filter(function (r) { return mKey(r.month).slice(0, 4) === String(y); }), monthsOfYear(y).filter(function (k) { return k >= first; })) };
       });
       var mItems = rows.map(function (r) { var k = mKey(r.month); return { lab: mShort(k) + " " + k.slice(0, 4), go: "m:" + k, s: agg([r]) }; });
-      h = sumBoxes(st) + gePanel(st, "Gestione energia · dal " + mLab(mKey(rows[0].month)))
+      h = sumBoxes(st) + gePanel(st, "Gestione energia · dal " + mLab(first))
         + '<div class="two">' + piePane(st, rows.length) + devPane(st) + '</div>'
         + (yItems.length > 1 ? chartsPane(yItems) : '')
         + tablePane("Anno per anno", yItems, st)
         + tablePane("Mese per mese", mItems.slice().reverse(), null)
-        + billPane(null, st);
+        + billPane(st);
     }
   }
   $("body").innerHTML = h;
@@ -543,17 +599,33 @@ function wireBody() {
       render(); window.scrollTo({ top: 0, behavior: "smooth" });
     });
   });
-  var bo = $("billOpen");
-  if (bo) bo.addEventListener("click", function (e) {
-    e.preventDefault();
-    var r = rowOf(curMonth); if (!r || !r.bill_path) return;
-    /* la finestra si apre subito, nel tocco: Safari blocca quelle aperte dopo un'attesa */
-    var w = window.open("", "_blank");
-    sb.storage.from(BUCKET).createSignedUrl(r.bill_path, 3600).then(function (x) {
-      if (x.error) throw x.error;
-      if (w) w.location = x.data.signedUrl; else location.href = x.data.signedUrl;
-    }).catch(function () { if (w) w.close(); toast("Non riesco ad aprire il PDF"); });
+  document.querySelectorAll("[data-bill-open]").forEach(function (b) {
+    b.addEventListener("click", function (e) { e.preventDefault(); openBillFile(b.dataset.billOpen); });
   });
+  document.querySelectorAll("[data-bill-edit]").forEach(function (b) {
+    b.addEventListener("click", function (e) { e.preventDefault(); openBill(b.dataset.billEdit); });
+  });
+  document.querySelectorAll("[data-bulk]").forEach(function (b) {
+    b.addEventListener("click", function (e) { e.preventDefault(); openBulkBills(); });
+  });
+  document.querySelectorAll("[data-view]").forEach(function (b) {
+    b.addEventListener("click", function (e) { e.preventDefault(); view = b.dataset.view; render(); window.scrollTo({ top: 0, behavior: "smooth" }); });
+  });
+  document.querySelectorAll("[data-gom]").forEach(function (b) {
+    b.addEventListener("click", function () { view = "mese"; curMonth = b.dataset.gom; render(); window.scrollTo({ top: 0, behavior: "smooth" }); });
+  });
+  if ($("bAddHand")) $("bAddHand").addEventListener("click", function () { openBill(null); });
+  if ($("bMore")) $("bMore").addEventListener("click", function () { showAllBills = true; render(); });
+}
+
+function openBillFile(id) {
+  var b = bills.filter(function (x) { return x.id === id; })[0]; if (!b || !b.path) return;
+  /* la finestra si apre subito, nel tocco: Safari blocca quelle aperte dopo un'attesa */
+  var w = window.open("", "_blank");
+  sb.storage.from(BUCKET).createSignedUrl(b.path, 3600).then(function (x) {
+    if (x.error) throw x.error;
+    if (w) w.location = x.data.signedUrl; else location.href = x.data.signedUrl;
+  }).catch(function () { if (w) w.close(); toast("Non riesco ad aprire il file"); });
 }
 
 document.querySelectorAll("#views button").forEach(function (b) {
@@ -566,14 +638,21 @@ document.querySelectorAll("#views button").forEach(function (b) {
 function load() {
   return Promise.all([
     guard(sb.from("energy_months").select("*").order("month", { ascending: true }), "mesi"),
-    guard(sb.from("energy_devices").select("*").order("sort", { ascending: true }), "dispositivi")
+    guard(sb.from("energy_devices").select("*").order("sort", { ascending: true }), "dispositivi"),
+    sb.from("energy_bills").select("*").order("period_from", { ascending: true })
   ]).then(function (res) {
     rows = res[0] || []; devs = res[1] || [];
+    /* le bollette hanno una tabella loro (schema13): se manca, la pagina
+       funziona lo stesso e lo dice */
+    billsMissing = !!res[2].error;
+    bills = res[2].error ? [] : (res[2].data || []);
+    computeAlloc();
     if (!curMonth) curMonth = rows.length ? mKey(rows[rows.length - 1].month) : thisMonth();
     if (!curYear) curYear = +curMonth.slice(0, 4);
     setStatus("ok", rows.length
       ? "Ultimo mese: <b>" + mLong(mKey(rows[rows.length - 1].month)) + "</b>"
       : "Nessun mese ancora. Si comincia a gennaio 2027");
+    if (billsMissing) setStatus("warn", "Per le bollette esegui <b>database/schema13.sql</b> su Supabase");
     render();
   }).catch(function (e) {
     var msg = String(e && e.message || "");
@@ -589,7 +668,7 @@ function load() {
 /* ---------------------------------------------------------------
    la finestra del mese
    --------------------------------------------------------------- */
-var mDirty = false, mBillFile = null, mRow = null;
+var mDirty = false, mRow = null, billsMissing = false;
 
 function activeDevsFor(r) {
   var d = r && r.devices || {};
@@ -614,13 +693,11 @@ function fillMonth(k) {
     h += '</div>';
   });
   $("mDev").innerHTML = h || '<p class="orig">Nessun dispositivo. Aggiungili da «🔌 Dispositivi».</p>';
-  $("b_eur").value = inStr(num(r.bill_eur));
-  $("b_kwh").value = inStr(num(r.bill_kwh));
-  $("b_from").value = r.bill_from ? String(r.bill_from).slice(0, 10) : "";
-  $("b_to").value = r.bill_to ? String(r.bill_to).slice(0, 10) : "";
+  var bs = billsIn([k]);
+  $("mBills").innerHTML = bs.length
+    ? bs.map(function (b) { return '<div>' + fmtD(b.period_from) + ' → ' + fmtD(b.period_to) + ' · <b>' + fmtEur(num(b.amount_eur)) + '</b>' + (b.supplier ? ' · ' + esc(b.supplier) : '') + '</div>'; }).join("")
+    : 'Nessuna bolletta copre questo mese.';
   $("mNotes").value = r.notes || "";
-  mBillFile = null; $("mBillFile").value = "";
-  $("mBillName").textContent = r.bill_path ? "PDF già caricato. Sceglierne un altro lo sostituisce." : "";
   $("mDel").hidden = !mRow;
   $("mPasteWrap").hidden = true; $("mPasteRes").textContent = "";
   mDirty = false;
@@ -718,14 +795,6 @@ $("mPasteGo").addEventListener("click", function () {
 });
 
 /* la bolletta: scelgo il file, e se è un PDF provo a leggerne i numeri */
-$("mBillPick").addEventListener("click", function () { $("mBillFile").click(); });
-$("mBillFile").addEventListener("change", function () {
-  var f = $("mBillFile").files[0]; if (!f) return;
-  mBillFile = f; mDirty = true;
-  $("mBillName").textContent = f.name;
-  if (/pdf$/i.test(f.name) || f.type === "application/pdf") readBill(f);
-});
-
 var PDF_SOURCES = [
   { lib: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.min.js",
     worker: "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/legacy/build/pdf.worker.min.js" },
@@ -774,35 +843,6 @@ function loadXlsx() {
   return xlsP;
 }
 
-function readBill(f) {
-  $("mBillName").textContent = f.name + " · lo leggo…";
-  loadPdf().then(function () { return f.arrayBuffer(); }).then(function (buf) {
-    return pdfjsLib.getDocument({ data: buf }).promise;
-  }).then(function (doc) {
-    var ps = [];
-    for (var p = 1; p <= Math.min(doc.numPages, 6); p++) {
-      ps.push(doc.getPage(p).then(function (pg) { return pg.getTextContent(); })
-        .then(function (tc) { return tc.items.map(function (it) { return it.str; }).join(" "); }));
-    }
-    return Promise.all(ps);
-  }).then(function (pages) {
-    var t = pages.join(" ").replace(/\s+/g, " "), got = [];
-    var NUM = "(\\d{1,3}(?:[.\\s]\\d{3})*(?:,\\d{1,2})|\\d+(?:[.,]\\d{1,2})?)";
-    var eur = t.match(new RegExp("(?:totale da pagare|importo da pagare|totale bolletta|totale fattura|totale documento)[^0-9€]{0,40}(?:€\\s*)?" + NUM, "i"));
-    var kwh = t.match(new RegExp("(?:consum[oi][^0-9]{0,60}?|energia (?:attiva|prelevata)[^0-9]{0,40}?)" + "(\\d{1,3}(?:\\.\\d{3})*(?:,\\d+)?|\\d+(?:,\\d+)?)\\s*kwh", "i"));
-    var per = t.match(/dal\s+(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})\s+al\s+(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/i);
-    function iso(d, m, y) { y = +y < 100 ? 2000 + +y : +y; return y + "-" + String(m).padStart(2, "0") + "-" + String(d).padStart(2, "0"); }
-    if (eur && !$("b_eur").value) { $("b_eur").value = inStr(num(eur[1].replace(/\s/g, ""))); got.push("importo"); }
-    if (kwh && !$("b_kwh").value) { $("b_kwh").value = inStr(num(kwh[1])); got.push("kWh"); }
-    if (per && !$("b_from").value) { $("b_from").value = iso(per[1], per[2], per[3]); $("b_to").value = iso(per[4], per[5], per[6]); got.push("periodo"); }
-    $("mBillName").innerHTML = esc(f.name) + (got.length
-      ? ' · <b style="color:var(--rust)">letti ' + got.join(", ") + ': controlla che siano giusti</b>'
-      : ' · non ho trovato i numeri da solo, scrivili tu');
-  }).catch(function () {
-    $("mBillName").textContent = f.name + " · non riesco a leggerlo, scrivi i numeri a mano";
-  });
-}
-
 function uploadPrivate(file) {
   var isImg = /^image\//.test(file.type);
   var prep = isImg ? compressImage(file, 1800, 0.82) : Promise.resolve(file);
@@ -829,20 +869,10 @@ $("mSave").addEventListener("click", function () {
     if (v == null) delete d[i.dataset.dev]; else d[i.dataset.dev] = v;
   });
   data.devices = d;
-  data.bill_eur = num($("b_eur").value);
-  data.bill_kwh = num($("b_kwh").value);
-  data.bill_from = $("b_from").value || null;
-  data.bill_to = $("b_to").value || null;
   data.notes = $("mNotes").value.trim() || null;
 
   var b = $("mSave"); b.disabled = true; b.textContent = "Salvo…";
-  var oldPath = old && old.bill_path;
-  var up = mBillFile ? uploadPrivate(mBillFile) : Promise.resolve(null);
-  up.then(function (u) {
-    if (u) { data.bill_path = u.path; data.bill_mime = u.mime; }
-    return guard(sb.from("energy_months").upsert(data, { onConflict: "month" }), "salva mese");
-  }).then(function () {
-    if (mBillFile && oldPath) sb.storage.from(BUCKET).remove([oldPath]);
+  guard(sb.from("energy_months").upsert(data, { onConflict: "month" }), "salva mese").then(function () {
     toast(mLong(k) + " salvato");
     $("mModal").hidden = true;
     view = "mese"; curMonth = k;
@@ -853,9 +883,8 @@ $("mSave").addEventListener("click", function () {
 
 $("mDel").addEventListener("click", function () {
   var k = $("mMonth").value, r = rowOf(k); if (!r) return;
-  if (!confirm("Elimino " + mLong(k).toLowerCase() + "? Spariscono il fotovoltaico, i dispositivi e la bolletta di quel mese, e non si può annullare.")) return;
+  if (!confirm("Elimino " + mLong(k).toLowerCase() + "? Spariscono il fotovoltaico e i dispositivi di quel mese (le bollette restano), e non si può annullare.")) return;
   guard(sb.from("energy_months").delete().eq("id", r.id), "elimina mese").then(function () {
-    if (r.bill_path) sb.storage.from(BUCKET).remove([r.bill_path]);
     toast("Eliminato"); $("mModal").hidden = true;
     return load();
   }).catch(function () { });
@@ -961,15 +990,14 @@ $("iDrop").addEventListener("click", function () { $("iFile").click(); });
 ["dragover", "drop"].forEach(function (ev) {
   $("iDrop").addEventListener(ev, function (e) {
     e.preventDefault();
-    if (ev === "drop" && e.dataTransfer.files[0]) readReport(e.dataTransfer.files[0]);
+    if (ev === "drop" && e.dataTransfer.files.length) readReports(e.dataTransfer.files);
   });
 });
-$("iFile").addEventListener("change", function () { if ($("iFile").files[0]) readReport($("iFile").files[0]); });
+$("iFile").addEventListener("change", function () { if ($("iFile").files.length) readReports($("iFile").files); });
 
-function readReport(f) {
-  $("iMsg").innerHTML = '<div class="infobox">Leggo ' + esc(f.name) + '…</div>';
+function tableOf(f) {
   var isCsv = /\.(csv|txt)$/i.test(f.name);
-  var p = isCsv
+  return isCsv
     ? f.text().then(parseCsv)
     : loadXlsx().then(function () { return f.arrayBuffer(); }).then(function (buf) {
       var wb = XLSX.read(buf, { type: "array", cellDates: true });
@@ -994,40 +1022,69 @@ function readReport(f) {
       }
       return XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: "" });
     });
-  p.then(function (table) {
-    imp = reportToMonths(table);
-    if (!imp.length) throw new Error("Nel file non trovo nessun mese.");
+}
+
+/* Più report insieme: ognuno diventa una lista di mesi, e i mesi si
+   uniscono. Se lo stesso mese compare in due file (il report annuale e
+   quello del mese, per esempio) tengo quello più completo: il consumo
+   più alto è quello che ha contato più giorni. */
+function readReports(fl) {
+  var files = Array.prototype.slice.call(fl), byMonth = {}, errs = [], done = 0;
+  $("iMsg").innerHTML = '<div class="infobox">Leggo ' + files.length + (files.length === 1 ? ' file' : ' file') + '…</div>';
+  var chain = Promise.resolve();
+  files.forEach(function (f) {
+    chain = chain.then(function () {
+      return tableOf(f).then(function (table) {
+        reportToMonths(table).forEach(function (o) {
+          o.files = [f.name];
+          var ex = byMonth[o.month];
+          if (!ex) { byMonth[o.month] = o; return; }
+          var keep = (o.consumption || 0) > (ex.consumption || 0) ? o : ex;
+          keep.files = ex.files.concat([f.name]); keep.dup = true;
+          byMonth[o.month] = keep;
+        });
+      }).catch(function (e) { errs.push(f.name + ": " + (e.message || "illeggibile")); })
+        .then(function () { done++; $("iMsg").innerHTML = '<div class="infobox">Letti ' + done + ' di ' + files.length + '…</div>'; });
+    });
+  });
+  chain.then(function () {
+    imp = Object.keys(byMonth).sort().map(function (k) { return byMonth[k]; });
+    iErrs = errs;
+    if (!imp.length) {
+      $("iMsg").innerHTML = '<div class="warnbox">' + esc(errs.join(" · ") || "Nei file non trovo nessun mese.") + '</div>';
+      return;
+    }
     var cur = thisMonth();
     imp.forEach(function (o) {
       o.on = o.month >= LANCIO;
       o.partial = o.month === cur || (o.lastDay && o.lastDay < new Date(+o.month.slice(0, 4), +o.month.slice(5), 0).getDate());
     });
-    /* se nel file c'è solo roba di prima del lancio, probabilmente la
-       stai provando: in quel caso la spunto tutta */
+    /* se nei file c'è solo roba di prima del lancio, la spunto tutta */
     if (!imp.some(function (o) { return o.on; })) imp.forEach(function (o) { o.on = true; });
     $("iDrop").hidden = true;
     drawImport();
-  }).catch(function (e) {
-    $("iMsg").innerHTML = '<div class="warnbox">' + esc(e.message || "Non riesco a leggere il file.") + '</div>';
   });
 }
+var iErrs = [];
 
 function drawImport() {
   var n = imp.filter(function (o) { return o.on; }).length;
   var pre = imp.some(function (o) { return o.month < LANCIO; }) && imp.some(function (o) { return o.month >= LANCIO; });
   $("iMsg").innerHTML = '<div class="infobox" style="margin-top:0">Trovati <b>' + imp.length + (imp.length === 1 ? ' mese' : ' mesi') + '</b>. '
     + 'Salvo solo i dati del fotovoltaico: dispositivi e bolletta dei mesi già caricati restano come sono. Un mese già presente viene aggiornato.'
-    + (pre ? ' I mesi prima di gennaio 2027 non sono spuntati: tocca per includerli.' : '') + '</div>';
+    + (pre ? ' I mesi prima di gennaio 2027 non sono spuntati: tocca per includerli, o <a href="#" id="iAll" style="color:var(--rust);font-weight:700">spuntali tutti</a>.' : '') + '</div>'
+    + (iErrs.length ? '<div class="warnbox">Non letti: ' + esc(iErrs.join(" · ")) + '</div>' : '');
   var h = '<div class="pvrow h"><span class="ck"></span><span>Mese</span><span>Prodotti</span><span>Consumo</span><span>Da rete</span><span>Immessi</span></div>';
   imp.forEach(function (o, i) {
     var ex = rowOf(o.month);
     h += '<div class="pvrow' + (o.on ? '' : ' skip') + '" data-i="' + i + '"><span class="ck">✓</span>'
-      + '<span>' + mLab(o.month) + (ex ? '<em>aggiorna</em>' : '') + (o.partial ? '<em>mese in corso</em>' : '') + '</span>'
+      + '<span>' + mLab(o.month) + (ex ? '<em>aggiorna</em>' : '') + (o.partial ? '<em>mese incompleto</em>' : '') + (o.dup ? '<em>in più file</em>' : '') + '</span>'
       + '<span>' + fk(o.pv_yield) + '</span><span>' + fk(o.consumption) + '</span><span>' + fk(o.grid_import) + '</span><span>' + fk(o.pv_export) + '</span></div>';
   });
   $("iPv").innerHTML = h; $("iPv").hidden = false; $("iFoot").hidden = false;
   $("iOk").textContent = n ? "Salva " + n + (n === 1 ? " mese" : " mesi") : "Niente da salvare";
   $("iOk").disabled = !n;
+  if ($("iAll")) $("iAll").addEventListener("click", function (e) { e.preventDefault(); imp.forEach(function (o) { o.on = true; }); drawImport(); });
   document.querySelectorAll("#iPv .pvrow[data-i]").forEach(function (el) {
     el.addEventListener("click", function () { var o = imp[+el.dataset.i]; o.on = !o.on; drawImport(); });
   });
@@ -1112,6 +1169,460 @@ $("dSave").addEventListener("click", function () {
 /* chiusura delle finestre toccando fuori */
 ["mModal", "iModal", "dModal"].forEach(function (id) {
   $(id).addEventListener("click", function (e) { if (e.target === $(id) && id !== "mModal") $(id).hidden = true; });
+});
+
+/* ---------------------------------------------------------------
+   le bollette
+   --------------------------------------------------------------- */
+var MESI_RE = "gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre";
+function meseN(s) { return MESI_RE.split("|").indexOf(String(s).toLowerCase()) + 1; }
+function iso(y, m, d) {
+  y = +y; if (y < 100) y += 2000;
+  return y + "-" + String(+m).padStart(2, "0") + "-" + String(+d).padStart(2, "0");
+}
+function lastDay(y, m) { return new Date(+y, +m, 0).getDate(); }
+function okPeriod(a, b) {
+  if (!a || !b) return false;
+  var y = +a.slice(0, 4), d = dayNum(b) - dayNum(a);
+  return y >= 2010 && y <= 2045 && d >= 0 && d <= 400;
+}
+var FORNITORI = ["Enel Energia", "Servizio Elettrico Nazionale", "Octopus", "Edison", "Hera", "A2A", "Iren", "Sorgenia",
+  "Plenitude", "Eni gas e luce", "Acea", "Illumia", "Engie", "Iberdrola", "Pulsee", "NeN", "Wekiwi", "Axpo", "E.ON", "Duferco", "Tate", "Optima"];
+
+/* Dal testo di una bolletta: periodo, importo, kWh, fornitore.
+   Ogni fornitore impagina a modo suo, quindi cerco in ordine dalle
+   formule più sicure («periodo di fatturazione dal … al …») alle più
+   vaghe. Quello che trovo va comunque controllato nell'anteprima. */
+function parseBill(text) {
+  var t = text.replace(/\s+/g, " "), out = { found: [] }, m;
+  var D = "(\\d{1,2})[\\/.\\-](\\d{1,2})[\\/.\\-](\\d{2,4})";
+  var SEP = "\\s*(?:al|a|-|–|—|\\/)\\s*";
+  var tries = [
+    new RegExp("(?:periodo|fornitura|fatturazione|riferimento|competenza|consumi)[^0-9]{0,70}?(?:dal\\s+)?" + D + SEP + D, "i"),
+    new RegExp("dal\\s+" + D + "\\s+al\\s+" + D, "i"),
+    new RegExp(D + "\\s*(?:-|–|—)\\s*" + D)
+  ];
+  for (var i = 0; i < tries.length && !out.from; i++) {
+    var re = new RegExp(tries[i].source, "gi");
+    while ((m = re.exec(t))) {
+      var a = iso(m[3], m[2], m[1]), b = iso(m[6], m[5], m[4]);
+      if (okPeriod(a, b)) { out.from = a; out.to = b; break; }
+    }
+  }
+  if (!out.from) {
+    /* «dal 1 novembre 2026 al 31 dicembre 2026», anche col primo anno sottinteso */
+    var re2 = new RegExp("(\\d{1,2})\\s+(" + MESI_RE + ")(?:\\s+(\\d{4}))?\\s*(?:al|-|–)\\s*(\\d{1,2})\\s+(" + MESI_RE + ")\\s+(\\d{4})", "gi");
+    while ((m = re2.exec(t))) {
+      var y2 = +m[6], m1 = meseN(m[2]), m2 = meseN(m[5]), y1 = m[3] ? +m[3] : (m1 > m2 ? y2 - 1 : y2);
+      var a2 = iso(y1, m1, m[1]), b2 = iso(y2, m2, m[4]);
+      if (okPeriod(a2, b2)) { out.from = a2; out.to = b2; break; }
+    }
+  }
+  if (!out.from) {
+    /* «novembre - dicembre 2026»: un bimestre */
+    var re3 = new RegExp("(" + MESI_RE + ")(?:\\s+(\\d{4}))?\\s*(?:-|–|\\/|e)\\s*(" + MESI_RE + ")\\s+(\\d{4})", "gi");
+    if ((m = re3.exec(t))) {
+      var yb = +m[4], ma = meseN(m[1]), mb = meseN(m[3]), ya = m[2] ? +m[2] : (ma > mb ? yb - 1 : yb);
+      var a3 = iso(ya, ma, 1), b3 = iso(yb, mb, lastDay(yb, mb));
+      if (okPeriod(a3, b3)) { out.from = a3; out.to = b3; }
+    }
+  }
+  if (!out.from) {
+    /* «periodo: novembre 2026»: un mese intero */
+    var re4 = new RegExp("(?:periodo|fornitura|competenza|consumi|bolletta|fattura)[^0-9]{0,40}?(" + MESI_RE + ")\\s+(\\d{4})", "i");
+    if ((m = t.match(re4))) {
+      var mm = meseN(m[1]);
+      out.from = iso(m[2], mm, 1); out.to = iso(m[2], mm, lastDay(m[2], mm));
+    }
+  }
+  if (out.from) out.found.push("periodo");
+
+  var N = "(-?\\d{1,3}(?:\\.\\d{3})+,\\d{2}|-?\\d+,\\d{2}|-?\\d+\\.\\d{2}(?!\\d))";
+  var eurTries = [
+    "totale\\s+(?:da\\s+pagare|bolletta|fattura|documento|importo\\s+da\\s+pagare|a\\s+pagare)",
+    "importo\\s+(?:da\\s+pagare|totale|bolletta|fattura)",
+    "da\\s+pagare",
+    "totale\\s+(?:dovuto|complessivo)"
+  ];
+  for (var e = 0; e < eurTries.length && out.eur == null; e++) {
+    if ((m = t.match(new RegExp(eurTries[e] + "[^0-9\\-]{0,45}" + N, "i")))) out.eur = num(m[1]);
+  }
+  if (out.eur != null) out.found.push("importo");
+
+  var K = "(\\d{1,3}(?:\\.\\d{3})+(?:,\\d+)?|\\d+(?:,\\d+)?)\\s*kwh";
+  var kTries = [
+    "(?:consum[oi]\\s+(?:fatturat[oi]|totale|totali|complessiv[oi]|del periodo|nel periodo|effettiv[oi]|rilevat[oi]|reali)|totale\\s+consumi|energia\\s+(?:attiva|prelevata|consumata|fatturata))[^0-9]{0,60}?",
+    "consum[oi][^0-9]{0,40}?"
+  ];
+  for (var k = 0; k < kTries.length && out.kwh == null; k++) {
+    /* «1.326 kWh» sono milleduecento, non uno virgola tre: nei kWh il
+       punto seguito da tre cifre è sempre il separatore delle migliaia */
+    if ((m = t.match(new RegExp(kTries[k] + K, "i")))) out.kwh = num(/^\d{1,3}(\.\d{3})+$/.test(m[1]) ? m[1].replace(/\./g, "") : m[1]);
+  }
+  if (out.kwh != null) out.found.push("kWh");
+
+  var low = t.toLowerCase();
+  out.supplier = FORNITORI.filter(function (f) { return low.indexOf(f.toLowerCase()) >= 0; })[0] || null;
+  return out;
+}
+
+function pdfText(f) {
+  return loadPdf().then(function () { return f.arrayBuffer(); }).then(function (buf) {
+    return pdfjsLib.getDocument({ data: buf }).promise;
+  }).then(function (doc) {
+    var ps = [];
+    for (var p = 1; p <= Math.min(doc.numPages, 8); p++) {
+      ps.push(doc.getPage(p).then(function (pg) { return pg.getTextContent(); })
+        .then(function (tc) { return tc.items.map(function (it) { return it.str; }).join(" "); }));
+    }
+    return Promise.all(ps);
+  }).then(function (pages) { return pages.join(" "); });
+}
+
+function fileHash(f) {
+  if (!(window.crypto && crypto.subtle)) return Promise.resolve(f.name + ":" + f.size);
+  return f.arrayBuffer().then(function (buf) { return crypto.subtle.digest("SHA-256", buf); }).then(function (h) {
+    return Array.prototype.map.call(new Uint8Array(h), function (x) { return x.toString(16).padStart(2, "0"); }).join("");
+  });
+}
+
+function perLab(a, b) {
+  if (!a || !b) return "—";
+  var ka = mKey(a), kb = mKey(b);
+  if (ka === kb) return mShort(ka) + " " + ka.slice(0, 4);
+  return mShort(ka) + (ka.slice(0, 4) === kb.slice(0, 4) ? "" : " " + ka.slice(0, 4)) + "–" + mShort(kb) + " " + kb.slice(0, 4);
+}
+
+/* ---------- caricamento in blocco ---------- */
+var bb = [];
+function openBulkBills() {
+  if (billsMissing) { toast("Prima esegui database/schema13.sql su Supabase"); return; }
+  bb = [];
+  $("bbDrop").hidden = false; $("bbPv").hidden = true; $("bbFoot").hidden = true; $("bbMsg").innerHTML = "";
+  $("bbFile").value = "";
+  $("bbModal").hidden = false;
+}
+$("billBtn").addEventListener("click", openBulkBills);
+$("mBulk").addEventListener("click", function () { $("mModal").hidden = true; openBulkBills(); });
+$("bbX").addEventListener("click", function () { $("bbModal").hidden = true; });
+$("bbCanc").addEventListener("click", function () { $("bbModal").hidden = true; });
+$("bbDrop").addEventListener("click", function () { $("bbFile").click(); });
+["dragover", "drop"].forEach(function (ev) {
+  $("bbDrop").addEventListener(ev, function (e) {
+    e.preventDefault();
+    if (ev === "drop" && e.dataTransfer.files.length) readBills(e.dataTransfer.files);
+  });
+});
+$("bbFile").addEventListener("change", function () { if ($("bbFile").files.length) readBills($("bbFile").files); });
+
+function readBills(fl) {
+  var files = Array.prototype.slice.call(fl), done = 0;
+  $("bbDrop").hidden = true;
+  $("bbMsg").innerHTML = '<div class="infobox" style="margin-top:0">Leggo ' + files.length + ' file…</div>';
+  var known = {};
+  bills.forEach(function (b) { if (b.file_hash) known[b.file_hash] = b; });
+  var chain = Promise.resolve();
+  files.forEach(function (f) {
+    chain = chain.then(function () {
+      var row = { file: f, name: f.name, on: true, note: "" };
+      bb.push(row);
+      return fileHash(f).then(function (h) {
+        row.hash = h;
+        if (known[h]) { row.on = false; row.note = "già caricata"; row.dupOf = known[h]; }
+        else if (bb.some(function (x) { return x !== row && x.hash === h; })) { row.on = false; row.note = "doppione in questa scelta"; }
+        if (!/pdf$/i.test(f.name) && f.type !== "application/pdf") { row.note = row.note || "è una foto: scrivi tu i dati"; return; }
+        return pdfText(f).then(function (txt) {
+          if (txt.replace(/\s/g, "").length < 40) { row.note = row.note || "PDF senza testo (scansione): scrivi tu i dati"; return; }
+          var p = parseBill(txt);
+          row.from = p.from || ""; row.to = p.to || ""; row.eur = p.eur; row.kwh = p.kwh; row.supplier = p.supplier;
+          if (!row.dupOf && row.from) {
+            /* stesso periodo e stesso importo di una già salvata: quasi certamente è lei */
+            var same = bills.filter(function (b) { return String(b.period_from).slice(0, 10) === row.from && String(b.period_to).slice(0, 10) === row.to && Math.abs(num(b.amount_eur) - (row.eur || 0)) < 0.01; })[0];
+            if (same) { row.on = false; row.note = "sembra già caricata"; }
+          }
+        }).catch(function () { row.note = row.note || "non riesco a leggerlo: scrivi tu i dati"; });
+      }).then(function () {
+        done++;
+        $("bbMsg").innerHTML = '<div class="infobox" style="margin-top:0">Letti ' + done + ' di ' + files.length + '…</div>';
+      });
+    });
+  });
+  chain.then(function () {
+    bb.sort(function (a, b) { return (a.from || "9999") < (b.from || "9999") ? -1 : 1; });
+    drawBulk();
+  });
+}
+
+function bbComplete(r) { return okPeriod(r.from, r.to) && r.eur != null; }
+
+function drawBulk() {
+  var on = bb.filter(function (r) { return r.on; });
+  var ready = on.filter(bbComplete), miss = on.length - ready.length;
+  var tot = ready.reduce(function (a, r) { return a + r.eur; }, 0);
+  $("bbMsg").innerHTML = '<div class="infobox" style="margin-top:0"><b>' + bb.length + (bb.length === 1 ? ' file' : ' file') + '</b>. '
+    + 'Controlla periodo, importo e kWh: li ho letti io, e una bolletta impaginata in modo strano può ingannarmi. '
+    + 'Il periodo decide in quali mesi finisce la spesa. I kWh sono facoltativi: se mancano uso il prelievo dalla rete letto dall\'inverter.</div>'
+    + (miss ? '<div class="warnbox">' + miss + (miss === 1 ? ' bolletta spuntata è incompleta' : ' bollette spuntate sono incomplete') + ': servono almeno il periodo e l\'importo.</div>' : '');
+  var h = '<div class="bbrow h"><span></span><span>File</span><span>Dal</span><span>Al</span><span>Importo €</span><span>kWh</span><span>Mesi</span></div>';
+  bb.forEach(function (r, i) {
+    var inc = r.on && !bbComplete(r);
+    h += '<div class="bbrow' + (r.on ? '' : ' skip') + (inc ? ' inc' : '') + '" data-i="' + i + '">'
+      + '<button type="button" class="ck" data-t="' + i + '">✓</button>'
+      + '<span class="fn" title="' + esc(r.name) + '">' + esc(r.name) + (r.supplier ? '<small>' + esc(r.supplier) + '</small>' : '') + (r.note ? '<em>' + esc(r.note) + '</em>' : '') + '</span>'
+      + '<input type="date" data-i="' + i + '" data-f="from" value="' + (r.from || "") + '">'
+      + '<input type="date" data-i="' + i + '" data-f="to" value="' + (r.to || "") + '">'
+      + '<input type="text" inputmode="decimal" data-i="' + i + '" data-f="eur" value="' + inStr(r.eur) + '">'
+      + '<input type="text" inputmode="decimal" data-i="' + i + '" data-f="kwh" value="' + inStr(r.kwh) + '">'
+      + '<span class="ml" id="bbml' + i + '">' + perLab(r.from, r.to) + '</span></div>';
+  });
+  $("bbPv").innerHTML = h; $("bbPv").hidden = false; $("bbFoot").hidden = false;
+  $("bbOk").textContent = ready.length ? "Salva " + ready.length + (ready.length === 1 ? " bolletta" : " bollette") + " · " + fmtEur(tot) : "Niente da salvare";
+  $("bbOk").disabled = !ready.length;
+  document.querySelectorAll("#bbPv [data-t]").forEach(function (el) {
+    el.addEventListener("click", function () { var r = bb[+el.dataset.t]; r.on = !r.on; drawBulk(); });
+  });
+  document.querySelectorAll("#bbPv input[data-f]").forEach(function (el) {
+    el.addEventListener("change", function () {
+      var r = bb[+el.dataset.i], f = el.dataset.f;
+      r[f] = f === "from" || f === "to" ? el.value : num(el.value);
+      /* scritta la data d'inizio di un mese intero, propongo la fine */
+      if (f === "from" && r.from && !r.to) r.to = r.from.slice(0, 8) + lastDay(r.from.slice(0, 4), r.from.slice(5, 7));
+      drawBulk();
+    });
+  });
+}
+
+$("bbOk").addEventListener("click", function () {
+  var todo = bb.filter(function (r) { return r.on && bbComplete(r); });
+  if (!todo.length) return;
+  var b = $("bbOk"); b.disabled = true;
+  var ok = 0, ko = [];
+  var chain = Promise.resolve();
+  todo.forEach(function (r, i) {
+    chain = chain.then(function () {
+      b.textContent = "Salvo " + (i + 1) + " di " + todo.length + "…";
+      return uploadPrivate(r.file).then(function (u) {
+        return guard(sb.from("energy_bills").insert({
+          period_from: r.from, period_to: r.to, amount_eur: r.eur, kwh: r.kwh == null ? null : r.kwh,
+          supplier: r.supplier || null, path: u.path, mime: u.mime, file_name: r.name, file_hash: r.hash || null
+        }), "bolletta").catch(function (e) {
+          sb.storage.from(BUCKET).remove([u.path]);
+          throw e;
+        });
+      }).then(function () { ok++; r.on = false; r.note = "salvata"; })
+        .catch(function (e) { ko.push(r.name); });
+    });
+  });
+  chain.then(function () {
+    toast(ok + (ok === 1 ? " bolletta salvata" : " bollette salvate") + (ko.length ? " · " + ko.length + " non riuscite" : ""));
+    if (!ko.length) $("bbModal").hidden = true; else drawBulk();
+    view = "spesa";
+    return load();
+  }).then(function () { b.disabled = false; });
+});
+
+/* ---------- una bolletta sola: a mano o da correggere ---------- */
+var bEditId = null, bFileNew = null;
+function openBill(id) {
+  if (billsMissing) { toast("Prima esegui database/schema13.sql su Supabase"); return; }
+  var b = id ? bills.filter(function (x) { return x.id === id; })[0] : null;
+  bEditId = b ? b.id : null; bFileNew = null; $("bFile").value = "";
+  $("bT").textContent = b ? "La bolletta" : "Una bolletta a mano";
+  $("bFrom").value = b ? String(b.period_from).slice(0, 10) : "";
+  $("bTo").value = b ? String(b.period_to).slice(0, 10) : "";
+  $("bEur").value = b ? inStr(num(b.amount_eur)) : "";
+  $("bKwh").value = b ? inStr(num(b.kwh)) : "";
+  $("bSup").value = b && b.supplier || "";
+  $("bNotes").value = b && b.notes || "";
+  $("bFileName").textContent = b && b.path ? (b.file_name || "file caricato") + ". Sceglierne un altro lo sostituisce." : "Nessun file";
+  $("bDel").hidden = !b;
+  $("bModal").hidden = false;
+}
+$("bX").addEventListener("click", function () { $("bModal").hidden = true; });
+$("bCanc").addEventListener("click", function () { $("bModal").hidden = true; });
+$("bPick").addEventListener("click", function () { $("bFile").click(); });
+$("bFile").addEventListener("change", function () {
+  var f = $("bFile").files[0]; if (!f) return;
+  bFileNew = f; $("bFileName").textContent = f.name;
+  if (/pdf$/i.test(f.name) || f.type === "application/pdf") {
+    $("bFileName").textContent = f.name + " · lo leggo…";
+    pdfText(f).then(function (t) {
+      var p = parseBill(t);
+      if (p.from && !$("bFrom").value) { $("bFrom").value = p.from; $("bTo").value = p.to; }
+      if (p.eur != null && !$("bEur").value) $("bEur").value = inStr(p.eur);
+      if (p.kwh != null && !$("bKwh").value) $("bKwh").value = inStr(p.kwh);
+      if (p.supplier && !$("bSup").value) $("bSup").value = p.supplier;
+      $("bFileName").innerHTML = esc(f.name) + (p.found.length ? ' · <b style="color:var(--rust)">letti ' + p.found.join(", ") + ': controlla</b>' : '');
+    }).catch(function () { $("bFileName").textContent = f.name; });
+  }
+});
+$("bSave").addEventListener("click", function () {
+  var d = {
+    period_from: $("bFrom").value, period_to: $("bTo").value,
+    amount_eur: num($("bEur").value), kwh: num($("bKwh").value),
+    supplier: $("bSup").value.trim() || null, notes: $("bNotes").value.trim() || null
+  };
+  if (!okPeriod(d.period_from, d.period_to)) { toast("Controlla il periodo"); return; }
+  if (d.amount_eur == null) { toast("Manca l'importo"); return; }
+  var old = bEditId ? bills.filter(function (x) { return x.id === bEditId; })[0] : null;
+  var btn = $("bSave"); btn.disabled = true;
+  var pre = bFileNew ? Promise.all([uploadPrivate(bFileNew), fileHash(bFileNew)]) : Promise.resolve(null);
+  pre.then(function (u) {
+    if (u) { d.path = u[0].path; d.mime = u[0].mime; d.file_name = bFileNew.name; d.file_hash = u[1]; }
+    return guard(old ? sb.from("energy_bills").update(d).eq("id", old.id) : sb.from("energy_bills").insert(d), "bolletta");
+  }).then(function () {
+    if (bFileNew && old && old.path) sb.storage.from(BUCKET).remove([old.path]);
+    toast("Bolletta salvata"); $("bModal").hidden = true;
+    return load();
+  }).catch(function () { }).then(function () { btn.disabled = false; });
+});
+$("bDel").addEventListener("click", function () {
+  var old = bills.filter(function (x) { return x.id === bEditId; })[0]; if (!old) return;
+  if (!confirm("Elimino la bolletta dal " + fmtD(old.period_from) + " al " + fmtD(old.period_to) + "? Sparisce anche il file, e non si può annullare.")) return;
+  guard(sb.from("energy_bills").delete().eq("id", old.id), "elimina bolletta").then(function () {
+    if (old.path) sb.storage.from(BUCKET).remove([old.path]);
+    toast("Eliminata"); $("bModal").hidden = true;
+    return load();
+  }).catch(function () { });
+});
+
+/* ---------------------------------------------------------------
+   la spesa
+   --------------------------------------------------------------- */
+var YCOL = ["#8C8577", "#4C93C9", "#3E8E5A", "#C49A4A", "#D9663A", "#9A5440"];
+function yColor(i, n) { return YCOL[(YCOL.length - n + i + YCOL.length * 10) % YCOL.length]; }
+
+function sumKeys(ks) {
+  var o = { eur: 0, n: 0, pEur: 0, pKwh: 0, kwh: 0 };
+  ks.forEach(function (k) {
+    var a = billAlloc[k]; if (!a) return;
+    o.eur += a.eur; o.n++; o.kwh += a.kwh;
+    var pr = priceOf(k); if (pr) { o.pEur += a.eur; o.pKwh += a.eur / pr; }
+  });
+  o.price = o.pKwh ? o.pEur / o.pKwh : null;
+  return o;
+}
+
+function yearBars(ys) {
+  var W = 720, H = 260, L = 50, B = 44, T = 26, R = 10;
+  var max = Math.max.apply(null, ys.map(function (y) { return y.s.eur; })) || 1;
+  var step = Math.pow(10, Math.floor(Math.log10(max))); if (max / step < 3) step /= 2;
+  var nice = Math.ceil(max / step) * step, ph = H - B - T, pw = W - L - R, bw = pw / ys.length;
+  var yv = function (v) { return T + ph - v / nice * ph; };
+  var s = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" style="height:260px">';
+  for (var g = 0; g <= nice + 1e-9; g += step) {
+    s += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + yv(g) + '" y2="' + yv(g) + '"/>'
+      + '<text class="lbl" x="' + (L - 6) + '" y="' + (yv(g) + 4) + '" text-anchor="end">' + fk(g, 0) + ' €</text>';
+  }
+  ys.forEach(function (y, i) {
+    var w = Math.min(bw * 0.56, 110), x = L + i * bw + (bw - w) / 2, cx = L + i * bw + bw / 2;
+    s += '<rect x="' + x.toFixed(1) + '" y="' + yv(y.s.eur).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + (yv(0) - yv(y.s.eur)).toFixed(1) + '" rx="5" fill="' + y.col + '"' + (y.s.n < 12 ? ' fill-opacity=".55"' : '') + '><title>' + y.y + ': ' + fmtEur(y.s.eur) + '</title></rect>'
+      + '<text x="' + cx.toFixed(1) + '" y="' + (yv(y.s.eur) - 8).toFixed(1) + '" text-anchor="middle" font-family="Bricolage Grotesque, system-ui" font-weight="600" font-size="15" fill="var(--ink)">' + fk(y.s.eur, 0) + ' €</text>'
+      + '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - 24) + '" text-anchor="middle" style="font-weight:700;font-size:13px;fill:var(--ink)">' + y.y + '</text>'
+      + '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + (y.s.n < 12 ? y.s.n + ' mesi · ' : '') + fk(y.s.eur / (y.s.n || 1), 0) + ' €/mese</text>';
+  });
+  return s + '</svg>';
+}
+
+function monthLines(ys) {
+  var W = 720, H = 250, L = 50, B = 26, T = 12, R = 12;
+  var max = 0;
+  ys.forEach(function (y) { monthsOfYear(y.y).forEach(function (k) { if (billAlloc[k]) max = Math.max(max, billAlloc[k].eur); }); });
+  max = max || 1;
+  var step = Math.pow(10, Math.floor(Math.log10(max))); if (max / step < 3) step /= 2;
+  var nice = Math.ceil(max / step) * step, ph = H - B - T, pw = W - L - R, bw = pw / 12;
+  var yv = function (v) { return T + ph - v / nice * ph; }, xv = function (m) { return L + (m + 0.5) * bw; };
+  var s = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '">';
+  for (var g = 0; g <= nice + 1e-9; g += step) {
+    s += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + yv(g) + '" y2="' + yv(g) + '"/>'
+      + '<text class="lbl" x="' + (L - 6) + '" y="' + (yv(g) + 4) + '" text-anchor="end">' + fk(g, 0) + ' €</text>';
+  }
+  for (var m = 0; m < 12; m++) s += '<text class="lbl" x="' + xv(m).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + MESI_BREVI[m + 1] + '</text>';
+  ys.forEach(function (y, idx) {
+    var last = idx === ys.length - 1, seg = [], segs = [];
+    monthsOfYear(y.y).forEach(function (k, m) {
+      var a = billAlloc[k];
+      if (a) seg.push([xv(m), yv(a.eur), k, a.eur]); else if (seg.length) { segs.push(seg); seg = []; }
+    });
+    if (seg.length) segs.push(seg);
+    segs.forEach(function (sg) {
+      if (sg.length > 1) s += '<polyline fill="none" stroke="' + y.col + '" stroke-width="' + (last ? 3 : 2) + '" stroke-linejoin="round" points="' + sg.map(function (p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ") + '"/>';
+      sg.forEach(function (p) { s += '<circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="' + (last ? 4.5 : 3.5) + '" fill="' + y.col + '" stroke="var(--paper)" stroke-width="1.5"><title>' + mLong(p[2]) + ': ' + fmtEur(p[3]) + '</title></circle>'; });
+    });
+  });
+  s += '</svg><div class="keys">' + ys.map(function (y) { return '<span><i style="background:' + y.col + '"></i>' + y.y + '</span>'; }).join("") + '</div>';
+  return s;
+}
+
+function spesaView() {
+  if (billsMissing) {
+    return '<div class="pane"><h3>Manca un pezzo del database</h3><p class="lead" style="margin:0">Le bollette hanno una tabella loro. Apri Supabase → SQL Editor ed esegui <b>database/schema13.sql</b>, poi ricarica la pagina. Non modifica niente di quello che c\'è già: aggiunge una tabella e ci copia le bollette che avevi messo nei mesi.</p></div>';
+  }
+  if (!bills.length) {
+    return '<div class="pane"><div class="empty" style="padding:40px 10px"><div class="emo">🧾</div><h3>Ancora nessuna bolletta</h3>'
+      + '<p style="color:var(--ink-soft)">Scegli tutti i PDF insieme, anche anni interi: li leggo, ti faccio controllare i numeri, e ogni bolletta finisce nei mesi che copre.</p>'
+      + '<button class="btn" data-bulk="1">🧾 Carica le bollette</button></div></div>';
+  }
+  var ks = Object.keys(billAlloc).sort(), lastK = ks[ks.length - 1];
+  var all = sumKeys(ks);
+  var l12 = []; for (var i = 0; i < 12; i++) l12.push(mAdd(lastK, -i));
+  var s12 = sumKeys(l12), p12 = sumKeys(l12.map(function (k) { return mAdd(k, -12); }));
+  var yNow = +lastK.slice(0, 4), lm = +lastK.slice(5);
+  var ytd = sumKeys(monthsOfYear(yNow).slice(0, lm)), ytdPrev = sumKeys(monthsOfYear(yNow - 1).slice(0, lm));
+  var diff = ytdPrev.n ? (ytd.eur - ytdPrev.eur) / ytdPrev.eur * 100 : null;
+
+  var yl = []; for (var y = +ks[0].slice(0, 4); y <= yNow; y++) yl.push(y);
+  var ys = yl.map(function (y, i) { return { y: y, s: sumKeys(monthsOfYear(y)), col: yColor(i, yl.length) }; });
+
+  var h = '<div class="sum">'
+    + '<div class="sbox"><div class="k">🧾 Speso in tutto</div><div class="v" style="color:var(--rust)">' + fmtEur(all.eur) + '</div><div class="s">dal ' + mLab(ks[0]) + ', ' + bills.length + (bills.length === 1 ? ' bolletta' : ' bollette') + '</div></div>'
+    + '<div class="sbox"><div class="k">📅 Ultimi 12 mesi</div><div class="v">' + fmtEur(s12.eur) + '</div><div class="s">' + fmtEur(s12.eur / (s12.n || 1)) + ' al mese'
+    + (p12.n >= 6 ? ' · ' + (s12.eur >= p12.eur ? '+' : '') + fk((s12.eur - p12.eur) / p12.eur * 100, 0) + '% sui 12 prima' : '') + '</div></div>'
+    + '<div class="sbox"><div class="k">📈 ' + yNow + (lm < 12 ? ' fino a ' + MESI_BREVI[lm].toLowerCase() : '') + '</div><div class="v">' + fmtEur(ytd.eur) + '</div><div class="s">'
+    + (diff != null ? '<b style="color:' + (diff > 0 ? 'var(--rust)' : '#3E7A4B') + '">' + (diff > 0 ? '+' : '') + fk(diff, 1) + '%</b> sugli stessi mesi del ' + (yNow - 1) : '&nbsp;') + '</div></div>'
+    + '<div class="sbox"><div class="k">⚡ Costo del kWh</div><div class="v">' + (s12.price != null ? fk(s12.price, 3) + ' €' : '—') + '</div><div class="s">ultimi 12 mesi, tutto compreso'
+    + (p12.price != null ? ' · prima ' + fk(p12.price, 3) : '') + '</div></div>'
+    + '</div>';
+
+  h += '<div class="two">'
+    + '<div class="pane"><h3>Anno per anno</h3><p class="lead">Quanto abbiamo speso di luce ogni anno. Gli anni a metà sono più chiari: per confrontarli guarda la media al mese.</p>' + yearBars(ys) + '</div>'
+    + '<div class="pane"><h3>Mese per mese, un anno sull\'altro</h3><p class="lead">Ogni linea è un anno: si vede subito quale inverno è costato di più.</p>' + monthLines(ys) + '</div>'
+    + '</div>';
+
+  /* la tabella anni × mesi */
+  h += '<div class="pane"><h3>La tabella della spesa</h3><p class="lead">Euro al mese, con le bollette divise fra i mesi che coprono. Tocca un mese per aprirlo.</p><div class="tw"><table class="st sp"><thead><tr><th>Anno</th>'
+    + MESI_BREVI.slice(1).map(function (m) { return '<th>' + m + '</th>'; }).join("")
+    + '<th>Totale</th><th>€/mese</th><th>kWh fatt.</th><th>€/kWh</th></tr></thead><tbody>';
+  ys.slice().reverse().forEach(function (y) {
+    h += '<tr><td><b><span class="dot" style="background:' + y.col + '"></span>' + y.y + '</b></td>';
+    monthsOfYear(y.y).forEach(function (k) {
+      var a = billAlloc[k];
+      h += a ? '<td class="c" data-gom="' + k + '">' + fk(a.eur, 0) + '</td>' : '<td class="g">·</td>';
+    });
+    h += '<td><b>' + fmtEur(y.s.eur) + '</b></td><td>' + fmtEur(y.s.eur / (y.s.n || 1)) + '</td><td>' + (y.s.kwh ? fk(y.s.kwh, 0) : '—') + '</td><td>' + (y.s.price != null ? fk(y.s.price, 3) : '—') + '</td></tr>';
+  });
+  h += '</tbody></table></div></div>';
+
+  /* l'archivio */
+  h += '<div class="pane"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><h3 style="flex:1">L\'archivio delle bollette</h3>'
+    + '<button class="btn-ghost" id="bAddHand">＋ A mano</button><button class="btn" data-bulk="1">🧾 Carica bollette</button></div>'
+    + '<div class="blist">' + bills.slice().reverse().map(function (b, bi) {
+      var e = num(b.amount_eur), k = num(b.kwh);
+      return '<div class="bl' + (bi >= 12 && !showAllBills ? ' more' : '') + '"><span><b>' + perLab(b.period_from, b.period_to) + '</b> · ' + fmtD(b.period_from) + ' → ' + fmtD(b.period_to)
+        + '<small>' + (b.supplier ? esc(b.supplier) + ' · ' : '') + (k ? fk(k, 0) + ' kWh · ' + fk(e / k, 3) + ' €/kWh' : 'kWh non indicati') + (b.notes ? ' · ' + esc(b.notes) : '') + '</small></span>'
+        + '<span class="am">' + fmtEur(e) + '</span>'
+        + (b.path ? '<button class="btn-ghost" data-bill-open="' + b.id + '">Apri</button>' : '')
+        + '<button class="btn-ghost" data-bill-edit="' + b.id + '">Modifica</button></div>';
+    }).join("") + '</div>'
+    + (bills.length > 12 && !showAllBills ? '<div style="text-align:center;margin-top:10px"><button class="btn-ghost" id="bMore">Mostra tutte (' + bills.length + ')</button></div>' : '')
+    + '</div>';
+  return h;
+}
+var showAllBills = false;
+
+/* chiusura delle finestre toccando fuori */
+["bbModal", "bModal"].forEach(function (id) {
+  $(id).addEventListener("click", function (e) { if (e.target === $(id) && id !== "bbModal") $(id).hidden = true; });
 });
 
 requireAuth().then(load);
