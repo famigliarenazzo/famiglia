@@ -86,6 +86,9 @@ Su supabase.com, nel tuo progetto, apri **SQL Editor** ed esegui i tre file
 13. `database/schema13.sql` · l'archivio delle bollette della luce.
     Aggiunge solo una tabella: i dati che ci sono gia' non vengono
     ne' modificati ne' cancellati
+14. `database/schema14.sql` · il canone RAI in una colonna sua, e il
+    canone delle bollette gia' caricate. L'importo dell'energia non
+    viene toccato
 
 ### 2. Chi può entrare
 
@@ -783,7 +786,36 @@ dodici mesi, per vedere quale inverno e' costato di piu'. Sotto, la
 tabella anni per mesi e l'archivio delle bollette, ognuna con il suo PDF.
 
 Se una bolletta non dice i kWh, il costo del kWh di quel mese si calcola
-col prelievo dalla rete letto dall'inverter.
+col prelievo dalla rete letto dall'inverter. Se il risultato e' fuori da
+ogni prezzo credibile (meno di 3 centesimi o piu' di 2 euro), il mese
+resta senza prezzo invece di sballare medie e grafici: succede d'estate,
+quando dalla rete non si prende quasi niente.
+
+### Il canone RAI
+
+Il canone non e' energia, e tenerlo insieme falsava il costo del kWh.
+Ogni bolletta ha due importi:
+
+- **Energia** · il totale della bolletta senza canone. E' l'unico che
+  entra nei conti: costo del kWh, spesa per mese, grafici, confronti
+  fra anni.
+- **Canone RAI** · a parte, 0 se in quella bolletta non c'e'.
+
+Dove compare una bolletta o la spesa di un periodo si vedono tutti e
+due, e il totale pagato: «23,85 € energia · + 9,00 € canone · 32,85 €
+pagati». Nella vista Spesa il primo riquadro dice anche quanto si e'
+pagato in tutto col canone, e la tabella ha le colonne Energia, Canone
+e Pagato.
+
+Dal PDF il canone si legge cosi': se la bolletta ha sia il «Totale
+bolletta» (o «Totale fattura», «Totale bolletta per fornitura…») sia il
+«Totale da pagare», il canone e' la differenza. E' l'unico modo con
+ènostra, che lo mette solo dentro il totale da pagare. Altrimenti si
+cerca la riga «Canone di abbonamento alla televisione». Come sempre,
+nell'anteprima si controlla e si corregge.
+
+Il fornitore ora si riconosce solo a parola intera: «Iren» non salta
+piu' fuori da parole che lo contengono. C'e' anche ènostra.
 
 ---
 

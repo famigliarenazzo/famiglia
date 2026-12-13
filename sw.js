@@ -1,7 +1,7 @@
 /* Service worker del portale di famiglia.
    Mette in cache solo l'involucro dell'app (HTML, CSS, icone).
    I dati passano sempre dalla rete: mai in cache. */
-var VERSION = "famiglia-v29";
+var VERSION = "famiglia-v31";
 var SHELL = [
   "./",
   "./index.html",
@@ -77,8 +77,15 @@ self.addEventListener("fetch", function (e) {
     && /\.(html|css|js|webmanifest)$|\/$/.test(url.pathname);
 
   if (isApp) {
+    /* "no-cache": il browser deve chiedere al sito se il file e' cambiato,
+       invece di servire la sua copia. Senza, dopo un aggiornamento poteva
+       arrivare la pagina nuova con lo script vecchio (o il contrario) per
+       una decina di minuti, e la pagina si rompeva. */
+    var fresh = e.request.mode === "navigate"
+      ? fetch(e.request.url, { cache: "no-cache", credentials: "same-origin" })
+      : fetch(e.request, { cache: "no-cache" });
     e.respondWith(
-      fetch(e.request).then(function (res) {
+      fresh.then(function (res) {
         if (res && res.ok) {
           var copy = res.clone();
           caches.open(VERSION).then(function (c) { c.put(e.request, copy); });
