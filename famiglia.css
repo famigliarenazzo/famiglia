@@ -394,3 +394,60 @@ html[data-theme="light"] .search input {
 button > svg:not([width]),
 a > svg:not([width]),
 label > svg:not([width]) { width: 1.15em; height: 1.15em; flex-shrink: 0; }
+
+/* ---------- campi affiancati: una regola sola per tutte le pagine ----------
+   Prima ogni pagina aveva la sua copia di .f2 con "1fr 1fr". Con 1fr gli
+   elementi della griglia non scendono sotto la loro larghezza naturale
+   (min-width: auto), e un campo data, che di natura e' largo (su Safari
+   iOS ancora di piu'), sfondava: "Al" usciva dal riquadro e "Dal" finiva
+   sotto "Al". minmax(0, 1fr) e min-width: 0 permettono alle colonne di
+   restringersi davvero. */
+.f2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+.f3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 12px; }
+.f2 > *, .f3 > *, .grid2 > *, [style*="grid-template-columns"] > * { min-width: 0; }
+@media (max-width: 560px) { .f3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* Sotto i 420 px due date affiancate non ci stanno con un minimo di aria:
+   la coppia va in colonna. Le altre coppie restano affiancate. */
+@media (max-width: 420px) { .f2:has(input[type="date"]), .f2:has(input[type="month"]) { grid-template-columns: minmax(0, 1fr); } }
+
+/* nessun campo puo' essere piu' largo del suo contenitore */
+input, select, textarea { max-width: 100%; min-width: 0; box-sizing: border-box; }
+
+/* Le date su iPhone: Safari le disegna a modo suo, centrate e con una
+   larghezza minima propria. Qui tornano campi come gli altri, allineati
+   a sinistra e larghi quanto il loro spazio. */
+input[type="date"], input[type="month"] {
+  -webkit-appearance: none; appearance: none; width: 100%; text-align: left;
+  min-height: 46px;
+}
+input[type="date"]::-webkit-date-and-time-value,
+input[type="month"]::-webkit-date-and-time-value { text-align: left; }
+
+/* La nota dopo il "·" nelle etichette di due campi affiancati: famiglia.js
+   la sposta sotto il campo, cosi' le due etichette di una riga restano
+   su una riga sola e i campi si allineano. */
+.fld .note { display: block; font-size: 11.5px; line-height: 1.35; color: var(--ink-soft); margin-top: 5px; }
+
+/* le righe di campi allineate (vedi alignRows in famiglia.js) */
+.f2.sub, .f3.sub { grid-auto-rows: auto; }
+.f2.sub > .fld, .f3.sub > .fld { display: grid; grid-row: span 2; grid-template-rows: subgrid; row-gap: 0; align-content: start; }
+.f2.sub > .fld > label, .f3.sub > .fld > label { align-self: end; }
+.f2.sub > .fld[hidden], .f3.sub > .fld[hidden] { display: none; }
+
+/* ---------- i pulsanti delle righe (documenti, scanner) ----------
+   Erano alti 28 px e attaccati: con un pollice si prendeva "Elimina"
+   volendo "Archivia". Ora sono alti almeno 40 px, distanziati, ed
+   "Elimina" sta da solo in fondo a destra, in rosso. */
+.doc .acts { display: flex; gap: 8px; flex-shrink: 0; align-items: center; }
+.doc .acts button {
+  min-height: 40px; padding: 8px 14px; border-radius: 10px; font-size: 13.5px; font-weight: 600;
+  border: 1px solid var(--paper-edge); background: transparent; color: var(--ink-soft); cursor: pointer;
+}
+.doc .acts button:hover { border-color: var(--brass); color: var(--brass-ink); }
+.doc .acts button[data-del] { margin-left: 14px; color: var(--rust); }
+.doc .acts button[data-del]:hover { background: var(--rust); border-color: var(--rust); color: #fff; }
+@media (max-width: 600px) {
+  .doc { flex-wrap: wrap; }
+  .doc .acts { width: 100%; flex-wrap: wrap; }
+  .doc .acts button[data-del] { margin-left: auto; }
+}

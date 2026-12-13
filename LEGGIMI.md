@@ -791,6 +791,31 @@ ogni prezzo credibile (meno di 3 centesimi o piu' di 2 euro), il mese
 resta senza prezzo invece di sballare medie e grafici: succede d'estate,
 quando dalla rete non si prende quasi niente.
 
+### Il prezzo del kWh: costo medio e prezzo variabile
+
+Una bolletta e' fatta di due pezzi: una quota fissa (potenza,
+commercializzazione, circa 20 euro al mese, che si pagano anche a
+consumo zero) e un prezzo per ogni kWh. Dividere tutto per i kWh da' il
+**costo medio**: d'inverno ha senso, d'estate no. Con 3 kWh presi dalla
+rete veniva 7-12 euro al kWh, e il risparmio del fotovoltaico calcolato
+con quel prezzo arrivava a migliaia di euro in un mese.
+
+Adesso i due numeri sono separati:
+
+- **Prezzo variabile** · quanto costa ogni kWh in piu'. Lo ricavo
+  fornitore per fornitore con una retta sulle sue bollette (importo al
+  mese = quota fissa + prezzo x kWh al mese; le bimestrali riportate al
+  mese). Se un fornitore ha troppe poche bollette uso la media dei mesi
+  con almeno 100 kWh (servono almeno tre mesi), altrimenti il prezzo del
+  fornitore piu' vicino nel tempo. Nella vista Spesa c'e' la tabella
+  «Il prezzo dell'energia, fornitore per fornitore», con quota fissa,
+  prezzo variabile e come e' stato ricavato.
+- **Costo medio, tutto compreso** · resta, con questo nome, ma non si
+  mostra quando nel mese i kWh sono meno di 50.
+
+Il **risparmio del fotovoltaico** usa solo il prezzo variabile: le
+quote fisse si pagano lo stesso, il sole non le tocca.
+
 ### Il canone RAI
 
 Il canone non e' energia, e tenerlo insieme falsava il costo del kWh.

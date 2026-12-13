@@ -27,6 +27,13 @@
   }
   html[data-theme="light"] .tabs button { border-color: var(--paper-edge); color: var(--ink-soft); }
   .tabs button.on { background: var(--brass); border-color: var(--brass); color: var(--on-brass); }
+  /* Su telefono la riga che scorreva di lato mostrava tre schede e mezza,
+     senza dire che ce n'erano altre. Qui vanno a capo: tre per riga, tutte
+     visibili, alte uguali anche quando il nome va su due righe. */
+  @media (max-width: 600px) {
+    .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow: visible; gap: 7px; }
+    .tabs button { white-space: normal; line-height: 1.25; padding: 9px 6px; min-height: 44px; text-align: center; font-size: 13px; }
+  }
 
   /* ---------- schede dei programmi ---------- */
   .progs { display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 15px; }

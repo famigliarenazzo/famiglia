@@ -170,8 +170,6 @@
   }
   .spine-pick button:hover { transform: scale(1.15); }
   .spine-pick button.on { border-color: var(--ink); transform: scale(1.15); }
-  .f2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .f3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
   .tagbox { display: flex; flex-wrap: wrap; gap: 6px; }
   .tag {
     font-size: 12.5px; font-weight: 600; padding: 6px 12px; border-radius: 99px;
@@ -196,7 +194,7 @@
   @media (max-width: 620px) {
     .fgrid { grid-template-columns: 1fr; }
     .fcov { max-width: 180px; margin: 0 auto; }
-    .f3 { grid-template-columns: 1fr 1fr; }
+    .f3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 
   /* ---------- importazione ---------- */

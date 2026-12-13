@@ -36,20 +36,26 @@
 
   /* ---------- bollette ---------- */
   .blist { margin-top: 12px; }
-  .bl { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--paper-edge); font-size: 13.5px; flex-wrap: wrap; }
+  /* una bolletta: sempre quattro righe, con o senza canone (billRow in energia.js) */
+  .bl { padding: 11px 0; border-bottom: 1px solid var(--paper-edge); font-size: 13.5px; }
   .bl:last-child { border-bottom: none; }
   .bl.more { display: none; }
-  .bl > span:first-child { flex: 1; min-width: 200px; }
-  .bl small { display: block; font-size: 11.5px; color: var(--ink-soft); margin-top: 2px; }
-  .bl .am { font-family: var(--disp); font-weight: 600; font-size: 16px; color: var(--rust); min-width: 90px; text-align: right; }
-  .bl .am small { font-family: var(--body); font-weight: 500; font-size: 11px; color: var(--ink-soft); }
+  .bl .b1 { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .bl .b1 b { font-size: 14.5px; }
+  .bl .b2, .bl .b3 { font-size: 12px; color: var(--ink-soft); margin-top: 3px; line-height: 1.45; }
+  .bl .b3 { color: var(--ink); opacity: .82; }
+  .bl .b4 { display: flex; gap: 8px; margin-top: 9px; }
+  .bl .am { font-family: var(--disp); font-weight: 600; font-size: 16px; color: var(--rust); white-space: nowrap; }
   .bill .sub { font-size: 11px; color: var(--ink-soft); margin-top: 2px; }
-  .bl .btn-ghost { padding: 6px 11px; font-size: 12.5px; }
+  .bl .btn-ghost { padding: 8px 14px; min-height: 38px; font-size: 13px; }
   /* dentro le carte chiare il pulsante deve essere scuro, come nelle finestre */
   .pane .btn-ghost { border-color: var(--paper-edge); color: var(--ink-soft); }
   .pane .btn-ghost:hover { border-color: var(--brass); background: var(--paper-soft); color: var(--ink); }
   .st.sp { min-width: 900px; }
   .st.sp td.c { cursor: pointer; }
+  .st.sp.sup { min-width: 0; }
+  .st.sp.sup td:first-child { white-space: normal; position: static; }
+  .st.sp.sup td small { display: block; font-size: 11px; color: var(--ink-soft); font-weight: 400; margin-top: 2px; }
   .st.sp td.c:hover { background: var(--paper-soft); color: var(--rust); font-weight: 700; }
   .st.sp tbody tr { cursor: default; }
   .st.sp tbody tr:hover td { background: none; }
@@ -71,6 +77,32 @@
   .bbrow input:focus { outline: none; border-color: var(--brass); }
   .bbrow.inc input[data-f="from"]:placeholder-shown, .bbrow.inc input:invalid { border-color: var(--rust); }
   .bbrow .ml { font-size: 12px; color: var(--ink-soft); font-weight: 600; }
+  .bbrow .bc { display: contents; }
+  .bbrow .bc > i, .bbrow .ml > i, .pvrow .v > i { display: none; }
+
+  /* Su telefono la tabella larga 900 px non ci sta: ogni riga diventa una
+     scheda. In alto spunta, file, fornitore e nota; sotto i campi a due a
+     due, ognuno con la sua didascalia. */
+  @media (max-width: 600px) {
+    #bbPv, #iPv { max-height: none; overflow: visible; border: none; }
+    #bbPv .bbrow.h, #iPv .pvrow.h { display: none; }
+    #bbPv .bbrow, #iPv .pvrow {
+      position: relative; min-width: 0; grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px 10px; padding: 12px; margin-bottom: 10px;
+      border: 1px solid var(--paper-edge); border-radius: 12px; background: var(--paper);
+    }
+    #bbPv .bbrow:last-child, #iPv .pvrow:last-child { border-bottom: 1px solid var(--paper-edge); }
+    #bbPv .bbrow .ck, #iPv .pvrow .ck { position: absolute; top: 12px; left: 12px; }
+    #bbPv .bbrow .fn, #iPv .pvrow > span:nth-child(2) { grid-column: 1 / -1; padding-left: 34px; min-height: 22px; white-space: normal; word-break: break-all; }
+    .bbrow .bc { display: block; }
+    #bbPv .bbrow .bc > i, #bbPv .bbrow .ml > i, #iPv .pvrow .v > i {
+      display: block; font-style: normal; font-size: 10.5px; font-weight: 700; letter-spacing: .06em;
+      text-transform: uppercase; color: var(--ink-soft); margin-bottom: 4px;
+    }
+    .bbrow input { font-size: 16px; padding: 9px 10px; }
+    .bbrow .ml { align-self: end; padding-bottom: 10px; font-size: 13px; color: var(--ink); }
+    #iPv .pvrow span.v { text-align: left; font-weight: 600; font-size: 14px; }
+  }
 
   /* ---------- le tre viste ---------- */
   .views { display: flex; gap: 6px; }
@@ -196,7 +228,8 @@
   .st .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: 0; }
 
   /* barre per mese */
-  .chart { width: 100%; height: 250px; display: block; }
+  /* disegnato alla misura vera (chartW in energia.js): niente rimpicciolimenti */
+  .chart { width: 100%; height: auto; display: block; overflow: visible; }
   .chart .grid { stroke: var(--paper-edge); stroke-width: 1; }
   .chart .lbl { fill: var(--ink-soft); font-size: 11px; font-family: var(--body); }
   .chart .ln { fill: none; stroke: #3E8E5A; stroke-width: 2.5; stroke-linejoin: round; }
@@ -210,9 +243,6 @@
   .msec > h3 { font-family: var(--disp); font-weight: 600; font-size: 16px; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
   .msec > h3 .act { margin-left: auto; }
   .msec > h3 .act .btn-ghost { padding: 6px 11px; font-size: 12.5px; }
-  .f2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
-  .f3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 12px; }
-  @media (max-width: 520px) { .f3 { grid-template-columns: 1fr 1fr; } }
   .devin { display: grid; grid-template-columns: 1fr 108px; gap: 8px; align-items: center; padding: 3px 0; }
   .devin span { font-size: 13.5px; }
   .devin input { padding: 9px 11px; border: 1px solid var(--paper-edge); border-radius: 10px; background: var(--field); color: var(--ink); font-size: 16px; text-align: right; width: 100%; }
@@ -416,11 +446,15 @@
       <div class="f2">
         <div class="fld"><label>Periodo · dal</label><input type="date" id="bFrom"></div>
         <div class="fld"><label>al</label><input type="date" id="bTo"></div>
-        <div class="fld"><label>Energia <span class="opt">· € senza canone</span></label><input type="text" inputmode="decimal" id="bEur"></div>
-        <div class="fld"><label>Canone RAI <span class="opt">· €, 0 se non c'è</span></label><input type="text" inputmode="decimal" id="bTv"></div>
-        <div class="fld"><label>kWh fatturati <span class="opt">· facoltativi</span></label><input type="text" inputmode="decimal" id="bKwh"></div>
       </div>
-      <div class="fld"><label>Fornitore <span class="opt">· facoltativo</span></label><input type="text" id="bSup"></div>
+      <div class="f2">
+        <div class="fld"><label>Energia €</label><input type="text" inputmode="decimal" id="bEur"><span class="note">senza canone</span></div>
+        <div class="fld"><label>Canone RAI €</label><input type="text" inputmode="decimal" id="bTv"><span class="note">0 se non c'è</span></div>
+      </div>
+      <div class="f2">
+        <div class="fld"><label>kWh fatturati</label><input type="text" inputmode="decimal" id="bKwh"><span class="note">facoltativi</span></div>
+        <div class="fld"><label>Fornitore</label><input type="text" id="bSup"><span class="note">facoltativo</span></div>
+      </div>
       <div class="fld"><label>Note <span class="opt">· facoltative</span></label><input type="text" id="bNotes" placeholder="Es. conguaglio"></div>
     </div>
     <div class="sheet-foot">
@@ -438,6 +472,6 @@
 <!-- il numero dopo "?v=" cambia a ogni aggiornamento: costringe il browser
      a prendere lo script nuovo invece di quello che ha in memoria, che con
      la pagina nuova non va d'accordo -->
-<script src="energia.js?v=14"></script>
+<script src="energia.js?v=15"></script>
 </body>
 </html>

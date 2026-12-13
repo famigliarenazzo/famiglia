@@ -125,42 +125,121 @@ function catsOf(r) {
    va metà a novembre e metà a dicembre; una dal 15/1 al 14/2 quasi
    metà e metà. Così la spesa di un mese è sempre la sua. */
 function dayNum(d) { var p = String(d).slice(0, 10).split("-"); return Date.UTC(+p[0], +p[1] - 1, +p[2]) / 86400000; }
+/* ---------------------------------------------------------------
+   il prezzo dell'energia: costo medio e prezzo variabile
+   ---------------------------------------------------------------
+   Una bolletta = quota fissa (potenza, commercializzazione: ~20 €/mese,
+   che si pagano anche a consumo zero) + prezzo × kWh. Dividere tutto per
+   i kWh da' il COSTO MEDIO, che d'inverno e' sensato, ma d'estate, con
+   3 kWh presi dalla rete, diventa 7-12 €/kWh. E il risparmio del
+   fotovoltaico calcolato con quel prezzo arrivava a migliaia di euro
+   in un mese.
+
+   Quello che il sole fa risparmiare e' solo la parte che cresce coi kWh:
+   il PREZZO VARIABILE. Lo ricavo fornitore per fornitore con una retta
+   sulle sue bollette (importo al mese = quota fissa + prezzo × kWh al
+   mese, le bimestrali riportate al mese): la pendenza e' il prezzo.
+   Se un fornitore ha troppe poche bollette per una retta credibile, uso
+   la media dei mesi con almeno 100 kWh, e se manca anche quella il
+   prezzo del fornitore piu' vicino nel tempo. */
+var supPrice = {};            // nome fornitore → { vp, fixed, n, method, from, to }
+var MIN_KWH_COSTO = 50;       // sotto questi kWh nel mese il costo medio non vuol dire niente
+function supKey(b) { return String(b && b.supplier || "").trim() || "Fornitore non indicato"; }
+function billMonths(b) { return (dayNum(b.period_to) - dayNum(b.period_from) + 1) / 30.4375; }
+function fitLine(pts) {
+  /* minimi quadrati: y = a + b x */
+  if (pts.length < 4) return null;
+  var n = pts.length, mx = 0, my = 0, minx = Infinity, maxx = -Infinity;
+  pts.forEach(function (p) { mx += p[0]; my += p[1]; minx = Math.min(minx, p[0]); maxx = Math.max(maxx, p[0]); });
+  mx /= n; my /= n;
+  /* servono mesi con consumi diversi: con tutti i punti vicini la retta e' a caso */
+  if (maxx - minx < 80) return null;
+  var sxx = 0, sxy = 0;
+  pts.forEach(function (p) { sxx += (p[0] - mx) * (p[0] - mx); sxy += (p[0] - mx) * (p[1] - my); });
+  if (!sxx) return null;
+  var b = sxy / sxx;
+  return { b: b, a: my - b * mx };
+}
+function computePrices() {
+  var g = {};
+  bills.forEach(function (b) {
+    var k = supKey(b), x = g[k] || (g[k] = { name: k, pts: [], n: 0, from: b.period_from, to: b.period_to });
+    x.n++;
+    if (String(b.period_from) < String(x.from)) x.from = b.period_from;
+    if (String(b.period_to) > String(x.to)) x.to = b.period_to;
+    var kwh = num(b.kwh), eur = num(b.amount_eur), mo = billMonths(b);
+    if (kwh != null && eur != null && mo > 0) x.pts.push([kwh / mo, eur / mo, mo]);
+  });
+  var ks = Object.keys(g);
+  ks.forEach(function (k) {
+    var x = g[k], f = fitLine(x.pts);
+    if (f && f.b >= 0.05 && f.b <= 0.8 && f.a > -15 && f.a < 120) {
+      x.vp = f.b; x.fixed = f.a; x.method = "retta";
+    } else {
+      /* la media include le quote fisse, quindi sovrastima: la uso solo
+         con almeno tre mesi pieni (100 kWh o piu'), dove pesano poco */
+      var se = 0, sk = 0, nb = 0;
+      x.pts.forEach(function (p) { if (p[0] >= 100) { se += p[1] * p[2]; sk += p[0] * p[2]; nb++; } });
+      if (nb >= 3) { x.vp = se / sk; x.method = "media"; }
+    }
+  });
+  /* chi non ha un prezzo suo prende quello del fornitore piu' vicino nel tempo */
+  var withP = ks.filter(function (k) { return g[k].vp != null; });
+  ks.forEach(function (k) {
+    var x = g[k]; if (x.vp != null) return;
+    var mid = (dayNum(x.from) + dayNum(x.to)) / 2, best = null, bd = Infinity;
+    withP.forEach(function (o) {
+      var d = Math.abs((dayNum(g[o].from) + dayNum(g[o].to)) / 2 - mid);
+      if (d < bd) { bd = d; best = o; }
+    });
+    if (best) { x.vp = g[best].vp; x.method = "vicino"; x.like = best; }
+  });
+  supPrice = g;
+}
+function vpOfBill(b) { var x = supPrice[supKey(b)]; return x && x.vp != null ? x.vp : null; }
+
 function computeAlloc() {
+  computePrices();
   billAlloc = {};
   bills.forEach(function (b) {
     var a0 = dayNum(b.period_from), a1 = dayNum(b.period_to), tot = a1 - a0 + 1;
     if (!(tot > 0)) return;
-    var eur = num(b.amount_eur) || 0, kwh = num(b.kwh), tv = tvOf(b);
+    var eur = num(b.amount_eur) || 0, kwh = num(b.kwh), tv = tvOf(b), vp = vpOfBill(b);
     for (var k = mKey(b.period_from); k <= mKey(b.period_to); k = mAdd(k, 1)) {
       var m0 = dayNum(k + "-01"), m1 = dayNum(mAdd(k, 1) + "-01") - 1;
       var days = Math.min(a1, m1) - Math.max(a0, m0) + 1;
       if (days <= 0) continue;
-      var f = days / tot, x = billAlloc[k] || (billAlloc[k] = { eur: 0, tv: 0, eurK: 0, kwh: 0, eurNoK: 0, ids: [], days: 0 });
+      var f = days / tot, x = billAlloc[k] || (billAlloc[k] = { eur: 0, tv: 0, eurK: 0, kwh: 0, eurNoK: 0, ids: [], days: 0, vS: 0, vW: 0 });
       /* il canone non è energia: sta in tv e non entra mai in eur,
          quindi €/kWh, grafici e confronti restano sul costo della luce */
       x.eur += eur * f; x.tv += tv * f; x.ids.push(b.id); x.days += days;
+      if (vp != null) { x.vS += vp * eur * f; x.vW += eur * f; }
       if (kwh != null) { x.eurK += eur * f; x.kwh += kwh * f; } else x.eurNoK += eur * f;
     }
   });
 }
 /* il prezzo del kWh di un mese: dai kWh fatturati se ci sono, altrimenti
    dal prelievo dalla rete letto dall'inverter */
-function priceOf(k) {
-  var p = rawPriceOf(k);
-  /* Un kWh fuori da 3 centesimi – 2 euro non è un prezzo, è un conto
-     che non torna: di solito una bolletta senza kWh in un mese in cui
-     dalla rete non si è preso quasi niente (estate, tutto dal sole).
-     Meglio nessun prezzo che uno assurdo che sballa medie e grafici. */
-  return p != null && p >= 0.03 && p <= 2 ? p : null;
-}
-function rawPriceOf(k) {
+/* La base del costo medio di un mese: euro e kWh. I kWh sono quelli
+   fatturati; dove una bolletta non li dice, uso il prelievo dalla rete
+   letto dall'inverter per la sua parte. */
+function costBasis(k) {
   var a = billAlloc[k]; if (!a) return null;
-  if (a.kwh > 0 && !a.eurNoK) return a.eurK / a.kwh;
+  if (a.kwh > 0 && !a.eurNoK) return { eur: a.eurK, kwh: a.kwh };
   var r = rowOf(k), imp = r ? num(r.grid_import) : null;
-  if (a.kwh > 0 && imp) return a.eur / (a.kwh + imp * a.eurNoK / a.eur);
-  if (a.kwh > 0) return a.eurK / a.kwh;
-  return imp ? a.eur / imp : null;
+  if (imp != null && a.eur) return { eur: a.eur, kwh: a.kwh + imp * a.eurNoK / a.eur };
+  if (a.kwh > 0) return { eur: a.eurK, kwh: a.kwh };
+  return null;
 }
+/* costo medio tutto compreso: niente sotto i 50 kWh, dove le quote
+   fisse divise per pochi kWh danno numeri senza senso */
+function avgCostOf(k) {
+  var c = costBasis(k);
+  return c && c.kwh >= MIN_KWH_COSTO ? c.eur / c.kwh : null;
+}
+/* il prezzo variabile del mese: quello del fornitore (o dei fornitori,
+   pesati per la loro parte, se due bollette si dividono il mese) */
+function varPriceOf(k) { var a = billAlloc[k]; return a && a.vW ? a.vS / a.vW : null; }
 function monthsOfYear(y) { var o = []; for (var m = 1; m <= 12; m++) o.push(y + "-" + String(m).padStart(2, "0")); return o; }
 
 /* I conti di un periodo. list sono i mesi con i dati dell'inverter e dei
@@ -170,7 +249,7 @@ function agg(list, keys) {
   keys = keys || list.map(function (r) { return mKey(r.month); });
   var s = { n: list.length, has: {}, cat: { clima: 0, acqua: 0, elettro: 0, altro: 0 },
     catBase: 0, nComplete: 0, over: [], dev: {}, fv: 0, fvBase: 0,
-    billEur: 0, billTv: 0, billKwh: 0, nBill: 0, pEur: 0, pKwh: 0, saved: 0, nSaved: 0, keys: keys };
+    billEur: 0, billTv: 0, billKwh: 0, nBill: 0, pEur: 0, pKwh: 0, vS: 0, vW: 0, saved: 0, nSaved: 0, keys: keys };
   PV_KEYS.forEach(function (k) { s[k] = 0; });
   list.forEach(function (r) {
     PV_KEYS.forEach(function (k) {
@@ -199,15 +278,18 @@ function agg(list, keys) {
   keys.forEach(function (k) {
     var a = billAlloc[k]; if (!a) return;
     s.billEur += a.eur; s.billTv += a.tv; s.billKwh += a.kwh; s.nBill++;
-    var pr = priceOf(k);
-    if (pr) { s.pEur += a.eur; s.pKwh += a.eur / pr; }
-    /* il risparmio si calcola mese per mese, ognuno col prezzo della
-       sua bolletta: un prezzo solo per tutto l'anno sarebbe sbagliato */
+    var cb = costBasis(k);
+    if (cb) { s.pEur += cb.eur; s.pKwh += cb.kwh; }
+    var vp = varPriceOf(k);
+    if (vp != null) { s.vS += vp * a.eur; s.vW += a.eur; }
+    /* il risparmio: i kWh arrivati dal sole per il prezzo VARIABILE di
+       quel mese. Le quote fisse si pagano lo stesso, il sole non le tocca. */
     var r = rowOf(k), cons = r ? num(r.consumption) : null, imp = r ? num(r.grid_import) : null;
-    if (pr && cons != null && imp != null) { s.saved += Math.max(0, cons - imp) * pr; s.nSaved++; }
+    if (vp != null && cons != null && imp != null) { s.saved += Math.max(0, cons - imp) * vp; s.nSaved++; }
   });
   PV_KEYS.forEach(function (k) { if (!s.has[k]) s[k] = null; });
-  s.eurKwh = s.pKwh ? s.pEur / s.pKwh : null;
+  s.eurKwh = s.pKwh >= MIN_KWH_COSTO ? s.pEur / s.pKwh : null;   // costo medio, tutto compreso
+  s.varPrice = s.vW ? s.vS / s.vW : null;                         // prezzo variabile
   return s;
 }
 
@@ -351,6 +433,38 @@ function devPane(s) {
   return h + '</div>';
 }
 
+/* «1–31 ago 2026», «1 nov – 31 dic 2024», «15 dic 2024 – 14 gen 2025» */
+function perShort(a, b) {
+  var p = String(a).slice(0, 10).split("-"), q = String(b).slice(0, 10).split("-");
+  var ma = MESI_BREVI[+p[1]].toLowerCase(), mb = MESI_BREVI[+q[1]].toLowerCase();
+  if (p[0] === q[0] && p[1] === q[1]) return +p[2] + "–" + +q[2] + " " + ma + " " + p[0];
+  if (p[0] === q[0]) return +p[2] + " " + ma + " – " + +q[2] + " " + mb + " " + p[0];
+  return +p[2] + " " + ma + " " + p[0] + " – " + +q[2] + " " + mb + " " + q[0];
+}
+/* Una bolletta, sempre con la stessa struttura, con o senza canone:
+   1. il mese (o i mesi) e il totale pagato, a destra
+   2. il periodo breve, il fornitore, i kWh
+   3. energia + canone, costo medio e prezzo variabile
+   4. i pulsanti */
+function billRow(b, note, extraCls) {
+  var e = num(b.amount_eur) || 0, k = num(b.kwh), tv = tvOf(b), mo = billMonths(b), vp = vpOfBill(b);
+  var r2 = [perShort(b.period_from, b.period_to)];
+  if (b.supplier) r2.push(esc(b.supplier));
+  r2.push(k != null ? fk(k, 0) + ' kWh' : 'kWh non indicati');
+  var r3 = [fmtEur(e) + ' energia' + (tv ? ' + ' + fmtEur(tv) + ' canone' : ', nessun canone')];
+  /* il costo medio solo se i kWh, riportati al mese, sono almeno 50 */
+  if (k != null && mo > 0 && k / mo >= MIN_KWH_COSTO) r3.push('costo medio ' + fk(e / k, 3) + ' €/kWh');
+  if (vp != null) r3.push('variabile ' + fk(vp, 3));
+  return '<div class="bl' + (extraCls || '') + '">'
+    + '<div class="b1"><b>' + perLab(b.period_from, b.period_to) + '</b><span class="am">' + fmtEur(e + tv) + '</span></div>'
+    + '<div class="b2">' + r2.join(' · ') + (b.notes ? ' · ' + esc(b.notes) : '') + '</div>'
+    + '<div class="b3">' + r3.join(' · ') + '</div>'
+    + (note ? '<div class="b3">' + note + '</div>' : '')
+    + '<div class="b4">' + (b.path ? '<button class="btn-ghost" data-bill-open="' + b.id + '">Apri</button>' : '')
+    + '<button class="btn-ghost" data-bill-edit="' + b.id + '">Modifica</button></div>'
+    + '</div>';
+}
+
 function billsIn(keys) {
   var set = {};
   keys.forEach(function (k) { (billAlloc[k] || { ids: [] }).ids.forEach(function (id) { set[id] = 1; }); });
@@ -364,23 +478,19 @@ function billPane(s, mese) {
     + '<div><div class="k">Energia' + (mese ? ' del mese' : '') + '</div><div class="v">' + fmtEur(s.billEur) + '</div></div>'
     + (s.billTv > 0.004 ? '<div><div class="k">Pagati, con il canone</div><div class="v">' + fmtEur(s.billEur + s.billTv) + '</div><div class="sub">di cui ' + fmtEur(s.billTv) + ' di canone RAI</div></div>' : '')
     + '<div><div class="k">kWh fatturati</div><div class="v">' + (s.billKwh ? fk(s.billKwh) : '—') + '</div></div>'
-    + '<div><div class="k">Costo per kWh</div><div class="v">' + (s.eurKwh != null ? fk(s.eurKwh, 3) + ' €' : "—") + '</div></div>'
-    + '<div><div class="k">Risparmiati dal sole ≈</div><div class="v">' + (risp != null ? fmtEur(risp) : "—") + '</div></div>'
+    + '<div><div class="k">Costo medio per kWh</div><div class="v">' + (s.eurKwh != null ? fk(s.eurKwh, 3) + ' €' : "—") + '</div><div class="sub">' + (s.eurKwh != null ? 'tutto compreso' : 'meno di ' + MIN_KWH_COSTO + ' kWh: non significativo') + '</div></div>'
+    + '<div><div class="k">Prezzo variabile</div><div class="v">' + (s.varPrice != null ? fk(s.varPrice, 3) + ' €' : "—") + '</div><div class="sub">per ogni kWh in più</div></div>'
+    + '<div><div class="k">Risparmiati dal sole ≈</div><div class="v">' + (risp != null ? fmtEur(risp) : "—") + '</div><div class="sub">col prezzo variabile</div></div>'
     + '</div>';
   if (mese) {
     var bs = billsIn([mese]);
     h += '<div class="blist">' + bs.map(function (b) {
-      var a = billAlloc[mese], tot = dayNum(b.period_to) - dayNum(b.period_from) + 1;
       var whole = mKey(b.period_from) === mese && mKey(b.period_to) === mese;
-      return '<div class="bl"><span><b>' + fmtD(b.period_from) + ' → ' + fmtD(b.period_to) + '</b>'
-        + (b.supplier ? ' · ' + esc(b.supplier) : '') + '<small>' + eurTv(num(b.amount_eur), tvOf(b))
-        + (whole ? '' : ' in tutto, ' + tot + ' giorni: a questo mese va la parte dei suoi giorni') + '</small></span>'
-        + (b.path ? '<button class="btn-ghost" data-bill-open="' + b.id + '">Apri</button>' : '')
-        + '<button class="btn-ghost" data-bill-edit="' + b.id + '">Modifica</button></div>';
+      return billRow(b, whole ? '' : 'Copre ' + perShort(b.period_from, b.period_to) + ': a questo mese va la parte dei suoi giorni.');
     }).join("") + '</div>';
-    h += '<div class="infobox">Il costo per kWh è quello dell\'energia, tutto compreso (quote fisse, oneri, IVA) ma senza il canone RAI, diviso per i kWh fatturati. Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati a quel prezzo.</div>';
+    h += '<div class="infobox">Il <b>costo medio</b> è tutta l\'energia della bolletta (quote fisse, oneri, IVA, senza canone RAI) divisa per i kWh fatturati: sotto i ' + MIN_KWH_COSTO + ' kWh non lo mostro, perché le quote fisse divise per pochi kWh danno numeri assurdi. Il <b>prezzo variabile</b> è quanto costa ogni kWh in più, ricavato dalle bollette del fornitore. Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati al prezzo variabile.</div>';
   } else {
-    h += '<div class="infobox">' + s.nBill + (s.nBill === 1 ? ' mese coperto' : ' mesi coperti') + ' dalle bollette. Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati al prezzo di ogni mese'
+    h += '<div class="infobox">' + s.nBill + (s.nBill === 1 ? ' mese coperto' : ' mesi coperti') + ' dalle bollette. Il risparmio è una stima: i kWh arrivati dal fotovoltaico, pagati al prezzo variabile di ogni mese'
       + (s.nSaved < s.nBill ? ' (solo i ' + s.nSaved + ' mesi che hanno anche il report)' : '') + '. Il dettaglio della spesa è nella vista <a href="#" data-view="spesa" style="color:var(--rust);font-weight:700">Spesa</a>.</div>';
   }
   return h + '</div>';
@@ -398,26 +508,49 @@ function sumBoxes(s) {
     + '<div class="sbox"><div class="k">🌤️ Dal sole</div><div class="v" style="color:#3E7A4B">' + (self != null ? fk(self, 1) + '%' : '—') + '</div>'
     + '<div class="s">del consumo coperto dal fotovoltaico</div></div>'
     + '<div class="sbox"><div class="k">🧾 Bollette</div><div class="v" style="color:var(--rust)">' + (s.nBill ? fmtEur(s.billEur) : '—') + '</div>'
-    + '<div class="s">' + (s.eurKwh != null ? fk(s.eurKwh, 3) + ' €/kWh' : '&nbsp;') + '</div></div>'
+    + '<div class="s">' + (s.eurKwh != null ? 'costo medio ' + fk(s.eurKwh, 3) + ' €/kWh' : '&nbsp;') + '</div></div>'
     + '</div>';
 }
+
+/* La larghezza vera del riquadro di un grafico. Prima ogni grafico era
+   disegnato largo 720 e rimpicciolito dal browser: su telefono le scritte
+   arrivavano a 5 px. Ora lo disegno alla misura in cui verra' mostrato,
+   cosi' 11 px restano 11 px. Sopra gli 820 px i riquadri sono due per
+   riga (.two), sotto sono a tutta larghezza. */
+function chartW() {
+  var cw = ($("body") && $("body").clientWidth) || 720;
+  var w = cw > 820 ? (cw - 18) / 2 : cw;
+  return Math.max(260, Math.min(720, Math.round(w - 38)));   // 38 = padding e bordo del riquadro
+}
+function chartH(W, big) { return W < 480 ? Math.round(big * 0.86) : big; }
+/* le etichette dei mesi: «Gen» se c'e' posto, «G» se no */
+function xLab(lab, room) { return room < 30 && /^[A-Za-z]{3}$/.test(lab) ? lab.charAt(0) : lab; }
+var lastChartW = 0;
+window.addEventListener("resize", function () {
+  clearTimeout(window.__chartT);
+  window.__chartT = setTimeout(function () {
+    if (view !== "mese" && Math.abs(chartW() - lastChartW) > 20) render();
+  }, 200);
+});
 
 /* barre impilate per mese (o per anno) */
 function stacked(items, keys, cols, opt) {
   opt = opt || {};
-  var W = 720, H = 250, L = 46, B = 26, T = 10, Rr = 8;
+  var W = chartW(), H = chartH(W, 250), L = 46, B = 26, T = 10, Rr = 8;
+  lastChartW = W;
   var max = 0;
   items.forEach(function (it) {
     var t = keys.reduce(function (a, k) { return a + (it.v[k] || 0); }, 0);
     max = Math.max(max, t, opt.line ? (it.line || 0) : 0);
   });
-  if (!max) max = 1;
+  /* niente da disegnare: meglio dirlo che mostrare un asse da 0 a 1 */
+  if (!max) return '<p class="lead" style="margin:6px 0 0">Nessun dato del fotovoltaico in questo periodo.</p>';
   var step = Math.pow(10, Math.floor(Math.log10(max))), nice = Math.ceil(max / step) * step;
   if (nice / step <= 2) step /= 2;
   nice = Math.ceil(max / step) * step;
   var ph = H - B - T, pw = W - L - Rr, bw = pw / items.length;
   var y = function (v) { return T + ph - v / nice * ph; };
-  var s = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none">';
+  var s = '<svg class="chart" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">';
   for (var g = 0; g <= nice + 1e-9; g += step) {
     s += '<line class="grid" x1="' + L + '" x2="' + (W - Rr) + '" y1="' + y(g) + '" y2="' + y(g) + '"/>'
       + '<text class="lbl" x="' + (L - 6) + '" y="' + (y(g) + 4) + '" text-anchor="end">' + fk(g, 0) + '</text>';
@@ -430,7 +563,7 @@ function stacked(items, keys, cols, opt) {
       s += '<rect x="' + x.toFixed(1) + '" y="' + y(acc + v).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + (y(acc) - y(acc + v)).toFixed(1) + '" fill="' + cols[j] + '"><title>' + esc(it.lab) + ' · ' + esc(opt.names[j]) + ': ' + fk(v) + ' kWh</title></rect>';
       acc += v;
     });
-    s += '<text class="lbl" x="' + (L + i * bw + bw / 2).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(it.lab) + '</text>';
+    s += '<text class="lbl" x="' + (L + i * bw + bw / 2).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(xLab(it.lab, bw)) + '</text>';
     if (opt.line && it.line != null) pts.push([L + i * bw + bw / 2, y(it.line), it]);
   });
   if (pts.length > 1) s += '<polyline class="ln" points="' + pts.map(function (p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ") + '"/>';
@@ -474,7 +607,7 @@ function tablePane(titolo, items, totS) {
     + '<tr><th></th><th class="grp" colspan="3">Fotovoltaico</th><th class="grp" colspan="4">Consumo di casa</th><th class="grp" colspan="4">Suddivisione</th><th class="grp" colspan="2">Bolletta</th></tr>'
     + '<tr><th>Periodo</th><th>Prodotti</th><th>Autocons.</th><th>Immessi</th><th>Totale</th><th>Da FV</th><th>Da rete</th><th>Dal sole</th>'
     + CAT_ORD.map(function (k) { return '<th><span class="dot" style="background:' + CATS[k].col + '"></span>' + CATS[k].corto + '</th>'; }).join("")
-    + '<th>Importo</th><th>€/kWh</th></tr></thead><tbody>';
+    + '<th>Energia</th><th>Costo medio<br>€/kWh</th></tr></thead><tbody>';
   items.forEach(function (it) {
     h += '<tr data-go="' + it.go + '"><td><b>' + esc(it.lab) + '</b></td>' + cells(it.s) + '</tr>';
   });
@@ -1115,7 +1248,9 @@ function drawImport() {
     var ex = rowOf(o.month);
     h += '<div class="pvrow' + (o.on ? '' : ' skip') + '" data-i="' + i + '"><span class="ck">✓</span>'
       + '<span>' + mLab(o.month) + (ex ? '<em>aggiorna</em>' : '') + (o.partial ? '<em>mese incompleto</em>' : '') + (o.dup ? '<em>in più file</em>' : '') + '</span>'
-      + '<span>' + fk(o.pv_yield) + '</span><span>' + fk(o.consumption) + '</span><span>' + fk(o.grid_import) + '</span><span>' + fk(o.pv_export) + '</span></div>';
+      /* la didascalia <i> si vede solo su telefono, dove la riga diventa una scheda */
+      + '<span class="v"><i>Prodotti</i>' + fk(o.pv_yield) + '</span><span class="v"><i>Consumo</i>' + fk(o.consumption) + '</span>'
+      + '<span class="v"><i>Da rete</i>' + fk(o.grid_import) + '</span><span class="v"><i>Immessi</i>' + fk(o.pv_export) + '</span></div>';
   });
   $("iPv").innerHTML = h; $("iPv").hidden = false; $("iFoot").hidden = false;
   $("iOk").textContent = n ? "Salva " + n + (n === 1 ? " mese" : " mesi") : "Niente da salvare";
@@ -1448,12 +1583,14 @@ function drawBulk() {
     h += '<div class="bbrow' + (r.on ? '' : ' skip') + (inc ? ' inc' : '') + '" data-i="' + i + '">'
       + '<button type="button" class="ck" data-t="' + i + '">✓</button>'
       + '<span class="fn" title="' + esc(r.name) + '">' + esc(r.name) + (r.supplier ? '<small>' + esc(r.supplier) + '</small>' : '') + (r.note ? '<em>' + esc(r.note) + '</em>' : '') + '</span>'
-      + '<input type="date" data-i="' + i + '" data-f="from" value="' + (r.from || "") + '">'
-      + '<input type="date" data-i="' + i + '" data-f="to" value="' + (r.to || "") + '">'
-      + '<input type="text" inputmode="decimal" data-i="' + i + '" data-f="eur" value="' + inStr(r.eur) + '">'
-      + '<input type="text" inputmode="decimal" data-i="' + i + '" data-f="tv" value="' + inStr(r.tv) + '"' + (tvMissing ? ' disabled title="Esegui schema14.sql"' : '') + '>'
-      + '<input type="text" inputmode="decimal" data-i="' + i + '" data-f="kwh" value="' + inStr(r.kwh) + '">'
-      + '<span class="ml" id="bbml' + i + '">' + perLab(r.from, r.to) + '</span></div>';
+      /* ogni campo ha la sua didascalia <i>: su schermo largo resta nascosta
+         (c'e' l'intestazione), su telefono la riga diventa una scheda e serve */
+      + '<label class="bc"><i>Dal</i><input type="date" data-i="' + i + '" data-f="from" value="' + (r.from || "") + '"></label>'
+      + '<label class="bc"><i>Al</i><input type="date" data-i="' + i + '" data-f="to" value="' + (r.to || "") + '"></label>'
+      + '<label class="bc"><i>Energia €</i><input type="text" inputmode="decimal" data-i="' + i + '" data-f="eur" value="' + inStr(r.eur) + '"></label>'
+      + '<label class="bc"><i>Canone €</i><input type="text" inputmode="decimal" data-i="' + i + '" data-f="tv" value="' + inStr(r.tv) + '"' + (tvMissing ? ' disabled title="Esegui schema14.sql"' : '') + '></label>'
+      + '<label class="bc"><i>kWh</i><input type="text" inputmode="decimal" data-i="' + i + '" data-f="kwh" value="' + inStr(r.kwh) + '"></label>'
+      + '<span class="ml" id="bbml' + i + '"><i>Mesi</i>' + perLab(r.from, r.to) + '</span></div>';
   });
   $("bbPv").innerHTML = h; $("bbPv").hidden = false; $("bbFoot").hidden = false;
   $("bbOk").textContent = ready.length ? "Salva " + ready.length + (ready.length === 1 ? " bolletta" : " bollette") + " · " + fmtEur(tot) + (totTv > 0.004 ? " + " + fmtEur(totTv) + " canone = " + fmtEur(tot + totTv) : "") : "Niente da salvare";
@@ -1579,23 +1716,26 @@ var YCOL = ["#8C8577", "#4C93C9", "#3E8E5A", "#C49A4A", "#D9663A", "#9A5440"];
 function yColor(i, n) { return YCOL[(YCOL.length - n + i + YCOL.length * 10) % YCOL.length]; }
 
 function sumKeys(ks) {
-  var o = { eur: 0, tv: 0, n: 0, pEur: 0, pKwh: 0, kwh: 0 };
+  var o = { eur: 0, tv: 0, n: 0, pEur: 0, pKwh: 0, kwh: 0, vS: 0, vW: 0 };
   ks.forEach(function (k) {
     var a = billAlloc[k]; if (!a) return;
     o.eur += a.eur; o.tv += a.tv; o.n++; o.kwh += a.kwh;
-    var pr = priceOf(k); if (pr) { o.pEur += a.eur; o.pKwh += a.eur / pr; }
+    var cb = costBasis(k); if (cb) { o.pEur += cb.eur; o.pKwh += cb.kwh; }
+    var vp = varPriceOf(k); if (vp != null) { o.vS += vp * a.eur; o.vW += a.eur; }
   });
-  o.price = o.pKwh ? o.pEur / o.pKwh : null;
+  o.price = o.pKwh >= MIN_KWH_COSTO ? o.pEur / o.pKwh : null;   // costo medio, tutto compreso
+  o.vprice = o.vW ? o.vS / o.vW : null;                         // prezzo variabile
   return o;
 }
 
 function yearBars(ys) {
-  var W = 720, H = 260, L = 50, B = 44, T = 26, R = 10;
+  var W = chartW(), narrow = W < 480, H = narrow ? 250 : 260, L = 50, B = narrow ? 58 : 44, T = 26, R = 10;
+  lastChartW = W;
   var max = Math.max.apply(null, ys.map(function (y) { return y.s.eur; })) || 1;
   var step = Math.pow(10, Math.floor(Math.log10(max))); if (max / step < 3) step /= 2;
   var nice = Math.ceil(max / step) * step, ph = H - B - T, pw = W - L - R, bw = pw / ys.length;
   var yv = function (v) { return T + ph - v / nice * ph; };
-  var s = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" style="height:260px">';
+  var s = '<svg class="chart" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">';
   for (var g = 0; g <= nice + 1e-9; g += step) {
     s += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + yv(g) + '" y2="' + yv(g) + '"/>'
       + '<text class="lbl" x="' + (L - 6) + '" y="' + (yv(g) + 4) + '" text-anchor="end">' + fk(g, 0) + ' €</text>';
@@ -1604,26 +1744,31 @@ function yearBars(ys) {
     var w = Math.min(bw * 0.56, 110), x = L + i * bw + (bw - w) / 2, cx = L + i * bw + bw / 2;
     s += '<rect x="' + x.toFixed(1) + '" y="' + yv(y.s.eur).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + (yv(0) - yv(y.s.eur)).toFixed(1) + '" rx="5" fill="' + y.col + '"' + (y.s.n < 12 ? ' fill-opacity=".55"' : '') + '><title>' + y.y + ': ' + fmtEur(y.s.eur) + '</title></rect>'
       + '<text x="' + cx.toFixed(1) + '" y="' + (yv(y.s.eur) - 8).toFixed(1) + '" text-anchor="middle" font-family="Bricolage Grotesque, system-ui" font-weight="600" font-size="15" fill="var(--ink)">' + fk(y.s.eur, 0) + ' €</text>'
-      + '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - 24) + '" text-anchor="middle" style="font-weight:700;font-size:13px;fill:var(--ink)">' + y.y + '</text>'
-      + '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + (y.s.n < 12 ? y.s.n + ' mesi · ' : '') + fk(y.s.eur / (y.s.n || 1), 0) + ' €/mese</text>';
+      + '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - B + 18) + '" text-anchor="middle" style="font-weight:700;font-size:13px;fill:var(--ink)">' + y.y + '</text>'
+      /* su telefono la riga sotto non ci sta: la divido in due */
+      + (narrow
+        ? '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - B + 34) + '" text-anchor="middle">' + fk(y.s.eur / (y.s.n || 1), 0) + ' €/mese</text>'
+          + (y.s.n < 12 ? '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - B + 49) + '" text-anchor="middle">' + y.s.n + ' mesi</text>' : '')
+        : '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + (y.s.n < 12 ? y.s.n + ' mesi · ' : '') + fk(y.s.eur / (y.s.n || 1), 0) + ' €/mese</text>');
   });
   return s + '</svg>';
 }
 
 function monthLines(ys) {
-  var W = 720, H = 250, L = 50, B = 26, T = 12, R = 12;
+  var W = chartW(), H = chartH(W, 250), L = 50, B = 26, T = 12, R = 12;
+  lastChartW = W;
   var max = 0;
   ys.forEach(function (y) { monthsOfYear(y.y).forEach(function (k) { if (billAlloc[k]) max = Math.max(max, billAlloc[k].eur); }); });
   max = max || 1;
   var step = Math.pow(10, Math.floor(Math.log10(max))); if (max / step < 3) step /= 2;
   var nice = Math.ceil(max / step) * step, ph = H - B - T, pw = W - L - R, bw = pw / 12;
   var yv = function (v) { return T + ph - v / nice * ph; }, xv = function (m) { return L + (m + 0.5) * bw; };
-  var s = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '">';
+  var s = '<svg class="chart" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">';
   for (var g = 0; g <= nice + 1e-9; g += step) {
     s += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + yv(g) + '" y2="' + yv(g) + '"/>'
       + '<text class="lbl" x="' + (L - 6) + '" y="' + (yv(g) + 4) + '" text-anchor="end">' + fk(g, 0) + ' €</text>';
   }
-  for (var m = 0; m < 12; m++) s += '<text class="lbl" x="' + xv(m).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + MESI_BREVI[m + 1] + '</text>';
+  for (var m = 0; m < 12; m++) s += '<text class="lbl" x="' + xv(m).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + xLab(MESI_BREVI[m + 1], bw) + '</text>';
   ys.forEach(function (y, idx) {
     var last = idx === ys.length - 1, seg = [], segs = [];
     monthsOfYear(y.y).forEach(function (k, m) {
@@ -1667,8 +1812,8 @@ function spesaView() {
     + (p12.n >= 6 ? ' · ' + (s12.eur >= p12.eur ? '+' : '') + fk((s12.eur - p12.eur) / p12.eur * 100, 0) + '% sui 12 prima' : '') + '</div></div>'
     + '<div class="sbox"><div class="k">📈 ' + yNow + (lm < 12 ? ' fino a ' + MESI_BREVI[lm].toLowerCase() : '') + '</div><div class="v">' + fmtEur(ytd.eur) + '</div><div class="s">'
     + (diff != null ? '<b style="color:' + (diff > 0 ? 'var(--rust)' : '#3E7A4B') + '">' + (diff > 0 ? '+' : '') + fk(diff, 1) + '%</b> sugli stessi mesi del ' + (yNow - 1) : '&nbsp;') + '</div></div>'
-    + '<div class="sbox"><div class="k">⚡ Costo del kWh</div><div class="v">' + (s12.price != null ? fk(s12.price, 3) + ' €' : '—') + '</div><div class="s">ultimi 12 mesi, tutto compreso'
-    + (p12.price != null ? ' · prima ' + fk(p12.price, 3) : '') + '</div></div>'
+    + '<div class="sbox"><div class="k">⚡ Il kWh</div><div class="v">' + (s12.vprice != null ? fk(s12.vprice, 3) + ' €' : '—') + '</div><div class="s">prezzo variabile, ultimi 12 mesi'
+    + (s12.price != null ? '<br>costo medio tutto compreso ' + fk(s12.price, 3) + ' €' : '') + '</div></div>'
     + '</div>';
 
   h += '<div class="two">'
@@ -1679,27 +1824,38 @@ function spesaView() {
   /* la tabella anni × mesi */
   h += '<div class="pane"><h3>La tabella della spesa</h3><p class="lead">Euro di energia al mese (senza canone RAI), con le bollette divise fra i mesi che coprono. A destra il canone e il totale pagato. Tocca un mese per aprirlo.</p><div class="tw"><table class="st sp"><thead><tr><th>Anno</th>'
     + MESI_BREVI.slice(1).map(function (m) { return '<th>' + m + '</th>'; }).join("")
-    + '<th>Energia</th><th>Canone</th><th>Pagato</th><th>€/mese</th><th>kWh fatt.</th><th>€/kWh</th></tr></thead><tbody>';
+    + '<th>Energia</th><th>Canone</th><th>Pagato</th><th>€/mese</th><th>kWh fatt.</th><th>Costo medio<br>€/kWh</th><th>Variabile<br>€/kWh</th></tr></thead><tbody>';
   ys.slice().reverse().forEach(function (y) {
     h += '<tr><td><b><span class="dot" style="background:' + y.col + '"></span>' + y.y + '</b></td>';
     monthsOfYear(y.y).forEach(function (k) {
       var a = billAlloc[k];
       h += a ? '<td class="c" data-gom="' + k + '">' + fk(a.eur, 0) + '</td>' : '<td class="g">·</td>';
     });
-    h += '<td><b>' + fmtEur(y.s.eur) + '</b></td><td>' + (y.s.tv > 0.004 ? fmtEur(y.s.tv) : '—') + '</td><td>' + fmtEur(y.s.eur + y.s.tv) + '</td><td>' + fmtEur(y.s.eur / (y.s.n || 1)) + '</td><td>' + (y.s.kwh ? fk(y.s.kwh, 0) : '—') + '</td><td>' + (y.s.price != null ? fk(y.s.price, 3) : '—') + '</td></tr>';
+    h += '<td><b>' + fmtEur(y.s.eur) + '</b></td><td>' + (y.s.tv > 0.004 ? fmtEur(y.s.tv) : '—') + '</td><td>' + fmtEur(y.s.eur + y.s.tv) + '</td><td>' + fmtEur(y.s.eur / (y.s.n || 1)) + '</td><td>' + (y.s.kwh ? fk(y.s.kwh, 0) : '—') + '</td><td>' + (y.s.price != null ? fk(y.s.price, 3) : '—') + '</td><td>' + (y.s.vprice != null ? fk(y.s.vprice, 3) : '—') + '</td></tr>';
   });
   h += '</tbody></table></div></div>';
+
+  /* come e' stato ricavato il prezzo variabile: si deve poter controllare */
+  var sp = Object.keys(supPrice).map(function (k) { return supPrice[k]; })
+    .sort(function (a, b) { return String(a.from) < String(b.from) ? -1 : 1; });
+  if (sp.length) {
+    h += '<div class="pane"><h3>Il prezzo dell\'energia, fornitore per fornitore</h3>'
+      + '<p class="lead">Ogni bolletta è una quota fissa più un prezzo per kWh. Dalle bollette di ogni fornitore ricavo i due pezzi con una retta: il prezzo variabile è quello che conta per il risparmio del fotovoltaico, perché le quote fisse si pagano lo stesso.</p>'
+      + '<div class="tw"><table class="st sp sup"><thead><tr><th>Fornitore</th><th>Bollette</th><th>Quota fissa<br>€/mese</th><th>Variabile<br>€/kWh</th></tr></thead><tbody>'
+      + sp.map(function (x) {
+        var come = x.method === "retta" ? "retta su " + x.pts.length + " bollette"
+          : x.method === "media" ? "media dei mesi sopra 100 kWh"
+          : x.method === "vicino" ? "come " + esc(x.like) + " (poche bollette)" : "non ricavabile";
+        return '<tr><td><b>' + esc(x.name) + '</b><small>' + mLab(mKey(x.from)) + ' – ' + mLab(mKey(x.to)) + ' · ' + come + '</small></td><td>' + x.n + '</td>'
+          + '<td>' + (x.fixed != null ? fk(x.fixed, 2) : '—') + '</td><td><b>' + (x.vp != null ? fk(x.vp, 3) : '—') + '</b></td></tr>';
+      }).join("") + '</tbody></table></div></div>';
+  }
 
   /* l'archivio */
   h += '<div class="pane"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><h3 style="flex:1">L\'archivio delle bollette</h3>'
     + '<button class="btn-ghost" id="bAddHand">＋ A mano</button><button class="btn" data-bulk="1">🧾 Carica bollette</button></div>'
     + '<div class="blist">' + bills.slice().reverse().map(function (b, bi) {
-      var e = num(b.amount_eur), k = num(b.kwh), tv = tvOf(b);
-      return '<div class="bl' + (bi >= 12 && !showAllBills ? ' more' : '') + '"><span><b>' + perLab(b.period_from, b.period_to) + '</b> · ' + fmtD(b.period_from) + ' → ' + fmtD(b.period_to)
-        + '<small>' + (b.supplier ? esc(b.supplier) + ' · ' : '') + (k ? fk(k, 0) + ' kWh · ' + fk(e / k, 3) + ' €/kWh' : 'kWh non indicati') + (b.notes ? ' · ' + esc(b.notes) : '') + '</small></span>'
-        + '<span class="am">' + fmtEur(e + tv) + (tv ? '<small>' + fmtEur(e) + ' + ' + fmtEur(tv) + ' canone</small>' : '') + '</span>'
-        + (b.path ? '<button class="btn-ghost" data-bill-open="' + b.id + '">Apri</button>' : '')
-        + '<button class="btn-ghost" data-bill-edit="' + b.id + '">Modifica</button></div>';
+      return billRow(b, '', bi >= 12 && !showAllBills ? ' more' : '');
     }).join("") + '</div>'
     + (bills.length > 12 && !showAllBills ? '<div style="text-align:center;margin-top:10px"><button class="btn-ghost" id="bMore">Mostra tutte (' + bills.length + ')</button></div>' : '')
     + '</div>';

@@ -161,3 +161,50 @@ function uploadPhoto(bucket, file) {
       });
   });
 }
+
+/* ---------- le note delle etichette, sotto il campo ----------
+   "Importo · € (negativo = uscita)": nelle righe con due campi affiancati
+   quella nota manda a capo l'etichetta di uno solo dei due, e il campo
+   finisce piu' in basso del vicino. La sposto sotto il campo, in piccolo:
+   le etichette restano su una riga e i campi allineati. Vale per tutte le
+   pagine, cosi' non bisogna ricordarsene ogni volta. */
+function notesBelow(root) {
+  (root || document).querySelectorAll(".f2 > .fld, .f3 > .fld").forEach(function (f) {
+    var lab = f.querySelector(":scope > label"), opt = lab && lab.querySelector(".opt");
+    var ctl = f.querySelector(":scope > input, :scope > select, :scope > textarea, :scope > .chipset");
+    if (!opt || !ctl || f.querySelector(":scope > .note")) return;
+    var txt = opt.textContent.replace(/^\s*·\s*/, "");
+    /* «· €», «· min»: cortissime, non mandano a capo niente e restano li' */
+    if (txt.length <= 8) return;
+    var n = document.createElement("span");
+    n.className = "note";
+    n.textContent = txt;
+    opt.remove();
+    ctl.parentNode.insertBefore(n, ctl.nextSibling);
+  });
+}
+/* L'altra meta' del lavoro: anche senza note, due etichette di lunghezza
+   diversa (una va a capo, l'altra no) fanno partire i campi ad altezze
+   diverse. Metto tutto quello che sta sotto l'etichetta in un blocco, e il
+   CSS (subgrid) da' alle etichette di una riga la stessa altezza. Lo faccio
+   solo dove la riga e' fatta tutta di campi con l'etichetta in cima. */
+function alignRows(root) {
+  (root || document).querySelectorAll(".f2, .f3").forEach(function (g) {
+    if (g.classList.contains("sub")) return;
+    var kids = Array.prototype.slice.call(g.children);
+    var ok = kids.length > 0 && kids.every(function (f) {
+      return f.classList.contains("fld") && f.firstElementChild && f.firstElementChild.tagName === "LABEL";
+    });
+    if (!ok) return;
+    kids.forEach(function (f) {
+      var body = document.createElement("div");
+      body.className = "fbody";
+      while (f.firstElementChild.nextSibling) body.appendChild(f.firstElementChild.nextSibling);
+      f.appendChild(body);
+    });
+    g.classList.add("sub");
+  });
+}
+function fixForms(root) { notesBelow(root); alignRows(root); }
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { fixForms(); });
+else fixForms();

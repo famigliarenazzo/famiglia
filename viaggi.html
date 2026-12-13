@@ -187,9 +187,7 @@
   .geo-res button:last-child { border-bottom: none; }
   .geo-res button:hover { background: var(--paper-soft); }
 
-  .f2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .f3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
-  @media (max-width: 560px) { .f3 { grid-template-columns: 1fr 1fr; } .f3 > :last-child { grid-column: 1/-1; } }
+  @media (max-width: 560px) { .f3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .f3 > :last-child { grid-column: 1/-1; } }
 
   .stars { display: flex; gap: 3px; }
   .stars button { font-size: 19px; opacity: .28; transition: .12s; }
