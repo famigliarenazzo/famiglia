@@ -89,6 +89,10 @@ Su supabase.com, nel tuo progetto, apri **SQL Editor** ed esegui i tre file
 14. `database/schema14.sql` · il canone RAI in una colonna sua, e il
     canone delle bollette gia' caricate. L'importo dell'energia non
     viene toccato
+15. `database/schema15.sql` · energia: i consumi annuali per
+    dispositivo, la zona (piano interrato), «misurato dal» e i gradi
+    giorno del mese. Solo aggiunte: riempie le colonne nuove dei sei
+    condizionatori, non tocca kWh, mesi e bollette
 
 ### 2. Chi può entrare
 
@@ -841,6 +845,29 @@ nell'anteprima si controlla e si corregge.
 
 Il fornitore ora si riconosce solo a parola intera: «Iren» non salta
 piu' fuori da parole che lo contengono. C'e' anche ènostra.
+
+### Conti piu' onesti: annuali, piano interrato, copertura, controlli
+
+- **Consumi dell'anno** · dalla vista Anno (sotto «I dispositivi») o
+  dalla finestra 🔌: un campo kWh per dispositivo, con accanto la somma
+  dei mesi gia' presenti. Su un anno vale il totale annuale se c'e',
+  altrimenti la somma dei mesi; le viste del mese usano solo i mensili.
+  «Dal lancio» e' la somma dei totali annui. Se annuale e mesi (tutti)
+  differiscono piu' del 5% c'e' un avviso nel pannello dispositivi.
+- **Piano interrato** · nella torta, dentro lo spicchio del clima, un
+  sotto-spicchio rosso scuro con taverna e lavanderia (zona impostabile
+  nella finestra 🔌).
+- **Misurato dal** · prima di quel mese un dispositivo non e' «coperto».
+  Se qualcuno non e' coperto, lo spicchio grigio diventa «Altro e non
+  misurato» e sotto la torta c'e' «misurati 3 su 11». Un anno e' coperto
+  col totale annuale, o se il dispositivo era misurato da gennaio (o dal
+  primo mese del periodo) e ha tutti i mesi. Vuoto = dal primo dato.
+- **Controllo delle bollette** · kWh fatturati contro il prelievo letto
+  dall'inverter, sul periodo intero della bolletta. ✓ in linea, ⚠ da
+  controllare, ? non verificabile; avviso in cima alla pagina.
+- **Inverni a confronto** · gradi giorno (base 20 °C) da Open-Meteo,
+  kWh del clima per grado giorno, stagione per stagione, casa e piano
+  interrato. I mesi chiusi si salvano in energy_months (hdd, cdd).
 
 ---
 

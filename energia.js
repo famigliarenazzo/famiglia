@@ -17,7 +17,7 @@ $("top").innerHTML = toolHeader("L'energia di casa", "");
    in memoria una pagina vecchia, lo script nuovo non trova i suoi
    pulsanti e si fermerebbe prima di leggere i dati: invece ricarico la
    pagina una volta, scavalcando la memoria. */
-if (!document.getElementById("billBtn")) {
+if (!document.getElementById("billBtn") || !document.getElementById("yModal")) {
   var giaRicaricata = false;
   try { giaRicaricata = sessionStorage.getItem("energiaReload") === "1"; sessionStorage.setItem("energiaReload", "1"); } catch (e) { }
   if (!giaRicaricata) location.replace(location.pathname + "?r=" + Date.now());
@@ -99,17 +99,19 @@ function rowOf(k) { return rows.filter(function (r) { return mKey(r.month) === k
 /* ---------------------------------------------------------------
    i conti di un periodo
    --------------------------------------------------------------- */
+function devById(id) { return devs.filter(function (x) { return x.id === id; })[0] || null; }
 function devCat(id) {
-  var d = devs.filter(function (x) { return x.id === id; })[0];
+  var d = devById(id);
   return d ? d.category : "elettro";
 }
 function hasDevices(r) {
   var d = r && r.devices || {};
   return Object.keys(d).some(function (k) { return d[k] != null && d[k] !== ""; });
 }
-/* Un mese è "completo" per la torta quando ha sia i dispositivi sia il
-   consumo totale: senza il totale non si può sapere quanto è «Altro». */
-function isComplete(r) { return hasDevices(r) && num(r.consumption) != null; }
+/* Prima la torta si mostrava solo nei mesi con almeno un dispositivo.
+   Adesso basta il consumo totale: quello che i dispositivi non coprono
+   finisce in «Altro e non misurato», e la torta lo dice (split). */
+function hasCons(r) { return !!r && num(r.consumption) != null; }
 
 function catsOf(r) {
   var c = { clima: 0, acqua: 0, elettro: 0 }, d = r.devices || {};
@@ -118,6 +120,138 @@ function catsOf(r) {
     c[devCat(id)] += v;
   });
   return c;
+}
+
+/* ---------------------------------------------------------------
+   i consumi annuali, la zona, «misurato dal»  (schema15)
+   ---------------------------------------------------------------
+   devYears: { 2024: { "<id dispositivo>": { id, kwh } } }
+   Il totale di un dispositivo in un anno è il valore annuale se c'è,
+   altrimenti la somma dei mesi. Nelle viste del mese contano solo i
+   mensili. */
+var devYears = {};
+var dyMissing = false;      // manca la tabella energy_device_years
+var devColsMissing = false; // mancano zone e measured_from in energy_devices
+var firstSeen = {};         // id → primo mese con un dato, se «misurato dal» è vuoto
+
+function mVal(r, id) { return r ? num((r.devices || {})[id]) : null; }
+function annualOf(y, id) { var o = devYears[y] && devYears[y][id]; return o ? num(o.kwh) : null; }
+function isInt(d) { return d && d.zone === "interrato"; }
+
+/* Da quando un dispositivo è misurato: «Misurato dal» se scritto,
+   altrimenti il primo mese in cui ha un dato. */
+function devStart(d) {
+  if (!d) return null;
+  if (d.measured_from) return mKey(d.measured_from);
+  return firstSeen[d.id] || null;
+}
+function computeFirstSeen() {
+  firstSeen = {};
+  rows.forEach(function (r) {
+    var k = mKey(r.month), d = r.devices || {};
+    Object.keys(d).forEach(function (id) {
+      if (num(d[id]) == null) return;
+      if (!firstSeen[id] || k < firstSeen[id]) firstSeen[id] = k;
+    });
+  });
+  Object.keys(devYears).forEach(function (y) {
+    Object.keys(devYears[y]).forEach(function (id) {
+      var k = y + "-01";
+      if (!firstSeen[id] || k < firstSeen[id]) firstSeen[id] = k;
+    });
+  });
+}
+
+/* Un dispositivo in un anno. yrows sono i mesi di quell'anno che fanno
+   parte del periodo mostrato.
+   Coperto vuol dire: c'è il totale annuale, oppure è misurato da prima
+   del primo di quei mesi e ha il valore di tutti. Un dispositivo che
+   comincia a dicembre non copre l'anno: gennaio–novembre sono in «Altro». */
+function yearInfo(d, y, yrows) {
+  var sum = 0, n = 0, ks = yrows.map(function (r) { return mKey(r.month); }).sort();
+  yrows.forEach(function (r) { var v = mVal(r, d.id); if (v != null) { sum += v; n++; } });
+  var a = annualOf(y, d.id), st = devStart(d);
+  var o = { months: n ? sum : null, n: n, annual: a };
+  o.total = a != null ? a : (n ? sum : null);
+  o.src = a != null ? "annuale" : n === 12 ? "da 12 mesi" : n ? "da " + n + (n === 1 ? " mese" : " mesi") : "";
+  o.covered = a != null || (!!st && ks.length > 0 && st <= ks[0] && n === ks.length);
+  /* l'avviso ha senso solo se i mesi ci sono tutti: un annuale contro
+     un mese solo differisce per forza */
+  if (a != null && n && n === ks.length && Math.abs(a - sum) > 0.05 * Math.max(Math.abs(a), Math.abs(sum))) {
+    o.warn = y + ": annuale " + fk(a, 0) + " kWh, dai mesi " + fk(sum, 0) + " kWh (" + n + (n === 1 ? " mese" : " mesi") + ")";
+  }
+  return o;
+}
+
+/* Il cuore della torta. mode "mese": un'unità per mese, solo mensili.
+   mode "anno": un'unità per anno, con i totali annui (vista Anno e
+   «Dal lancio», che è la somma dei totali annui).
+   Restituisce le fette, i kWh per dispositivo, e chi è coperto. */
+function split(list, mode) {
+  var o = { cat: { clima: 0, acqua: 0, elettro: 0, altro: 0 }, dev: {}, src: {}, warn: [],
+    clInt: 0, over: [], nUnits: 0, consMissing: [], cov: {}, hidden: {}, partial: false, anyCov: false };
+  var units = [];
+  if (mode === "mese") list.forEach(function (r) { units.push({ lab: mKey(r.month), rows: [r] }); });
+  else {
+    var by = {};
+    list.forEach(function (r) {
+      var y = mKey(r.month).slice(0, 4);
+      if (!by[y]) { by[y] = { lab: y, y: +y, rows: [] }; units.push(by[y]); }
+      by[y].rows.push(r);
+    });
+  }
+  var covAll = {}, srcs = {};
+  devs.forEach(function (d) { if (d.active) covAll[d.id] = true; });
+  units.forEach(function (u) {
+    var cr = u.rows.filter(hasCons);
+    if (!cr.length) return;    // senza il consumo totale non si sa quanto è «Altro»
+    if (mode !== "mese" && cr.length < u.rows.length) {
+      u.rows.forEach(function (r) { if (!hasCons(r)) o.consMissing.push(mKey(r.month)); });
+    }
+    var cons = cr.reduce(function (a, r) { return a + num(r.consumption); }, 0), tracked = 0;
+    o.nUnits++;
+    devs.forEach(function (d) {
+      var v, cov;
+      if (mode === "mese") {
+        var k = u.lab, st = devStart(d);
+        v = mVal(u.rows[0], d.id);
+        cov = v != null && !!st && k >= st;
+      } else {
+        var yi = yearInfo(d, u.y, u.rows);
+        v = yi.total; cov = yi.covered;
+        /* su un anno solo: «da 12 mesi», «da 7 mesi», «annuale»; su più
+           anni dico solo quali sono annuali, se ce ne sono */
+        if (yi.src && (units.length === 1 || yi.annual != null)) (srcs[d.id] || (srcs[d.id] = [])).push(units.length > 1 ? "annuale " + u.lab : yi.src);
+        if (yi.warn) o.warn.push(d.name + " · " + yi.warn);
+      }
+      if (v != null) {
+        o.dev[d.id] = (o.dev[d.id] || 0) + v;
+        o.cat[d.category] += v; tracked += v;
+        if (d.category === "clima" && isInt(d)) o.clInt += v;
+      }
+      if (d.active && !cov) covAll[d.id] = false;
+    });
+    var altro = cons - tracked;
+    if (altro < -0.05) o.over.push(u.lab);
+    o.cat.altro += Math.max(0, altro);
+  });
+  o.src = srcs;
+  /* copertura per categoria, solo fra i dispositivi attivi */
+  ["clima", "acqua", "elettro"].forEach(function (c) {
+    var act = devs.filter(function (d) { return d.active && d.category === c; });
+    var ok = act.filter(function (d) { return o.nUnits && covAll[d.id]; });
+    o.cov[c] = { n: act.length, ok: ok.length, miss: act.filter(function (d) { return !(o.nUnits && covAll[d.id]); }).map(function (d) { return d.name; }) };
+    if (ok.length < act.length) o.partial = true;
+    if (ok.length) o.anyCov = true;
+    /* una categoria senza nessun dispositivo coperto non è una fetta:
+       quello che ha misurato a pezzi va con il resto non misurato */
+    if (act.length && !ok.length) {
+      o.hidden[c] = true;
+      o.cat.altro += o.cat[c];
+      if (c === "clima") o.clInt = 0;
+    }
+  });
+  return o;
 }
 
 /* Una bolletta copre un periodo, non un mese: la divido fra i mesi
@@ -245,10 +379,10 @@ function monthsOfYear(y) { var o = []; for (var m = 1; m <= 12; m++) o.push(y + 
 /* I conti di un periodo. list sono i mesi con i dati dell'inverter e dei
    dispositivi; keys sono i mesi da guardare per le bollette (che possono
    esserci anche dove il report manca). */
-function agg(list, keys) {
+function agg(list, keys, mode) {
   keys = keys || list.map(function (r) { return mKey(r.month); });
-  var s = { n: list.length, has: {}, cat: { clima: 0, acqua: 0, elettro: 0, altro: 0 },
-    catBase: 0, nComplete: 0, over: [], dev: {}, fv: 0, fvBase: 0,
+  mode = mode || "mese";
+  var s = { n: list.length, has: {}, mode: mode, fv: 0, fvBase: 0,
     billEur: 0, billTv: 0, billKwh: 0, nBill: 0, pEur: 0, pKwh: 0, vS: 0, vW: 0, saved: 0, nSaved: 0, keys: keys };
   PV_KEYS.forEach(function (k) { s[k] = 0; });
   list.forEach(function (r) {
@@ -259,22 +393,12 @@ function agg(list, keys) {
     });
     var cons = num(r.consumption), imp = num(r.grid_import);
     if (cons != null && imp != null) { s.fv += Math.max(0, cons - imp); s.fvBase += cons; }
-
-    var d = r.devices || {};
-    Object.keys(d).forEach(function (id) {
-      var v = num(d[id]); if (v == null) return;
-      s.dev[id] = (s.dev[id] || 0) + v;
-    });
-    if (isComplete(r)) {
-      var c = catsOf(r), tracked = c.clima + c.acqua + c.elettro;
-      s.cat.clima += c.clima; s.cat.acqua += c.acqua; s.cat.elettro += c.elettro;
-      var altro = cons - tracked;
-      if (altro < -0.05) s.over.push(mKey(r.month));
-      s.cat.altro += Math.max(0, altro);
-      s.catBase += Math.max(cons, tracked);
-      s.nComplete++;
-    }
   });
+  /* le fette e i dispositivi: vedi split() */
+  var sp = split(list, mode);
+  s.cat = sp.cat; s.dev = sp.dev; s.devSrc = sp.src; s.devWarn = sp.warn; s.clInt = sp.clInt;
+  s.over = sp.over; s.nComplete = sp.nUnits; s.consMissing = sp.consMissing;
+  s.cov = sp.cov; s.hidden = sp.hidden; s.partial = sp.partial; s.anyCov = sp.anyCov;
   keys.forEach(function (k) {
     var a = billAlloc[k]; if (!a) return;
     s.billEur += a.eur; s.billTv += a.tv; s.billKwh += a.kwh; s.nBill++;
@@ -368,7 +492,21 @@ function gePanel(s, titolo) {
   return h + '</div>';
 }
 
-function pie(vals) {
+/* il piano interrato: rosso scuro, ben distinto dall'arancio del clima */
+var COL_INT = "#A3261E";
+
+function slicePath(a, da, col, title) {
+  if (da >= 359.99) return '<circle cx="100" cy="100" r="96" fill="' + col + '"><title>' + title + '</title></circle>';
+  var p0 = pt(a, 96), p1 = pt(a + da, 96);
+  return '<path fill="' + col + '" d="M100 100 L' + p0[0].toFixed(2) + ' ' + p0[1].toFixed(2)
+    + ' A96 96 0 ' + (da > 180 ? 1 : 0) + ' 1 ' + p1[0].toFixed(2) + ' ' + p1[1].toFixed(2) + ' Z"><title>'
+    + title + '</title></path>';
+}
+/* vals: i kWh per categoria (le categorie nascoste sono già dentro
+   «altro» e qui arrivano a 0). sub: i kWh clima del piano interrato,
+   disegnati dentro lo spicchio clima, attaccati al suo bordo iniziale:
+   lo spicchio clima resta largo uguale, il sotto-spicchio ne è una parte. */
+function pie(vals, sub) {
   var tot = CAT_ORD.reduce(function (a, k) { return a + (vals[k] || 0); }, 0);
   var s = '<svg viewBox="0 0 200 200">';
   if (!tot) return s + '<circle cx="100" cy="100" r="96" fill="var(--paper-soft)"/></svg>';
@@ -376,45 +514,87 @@ function pie(vals) {
   CAT_ORD.forEach(function (k) {
     var v = vals[k] || 0; if (!v) return;
     var da = v / tot * 360;
-    if (da >= 359.99) { s += '<circle cx="100" cy="100" r="96" fill="' + CATS[k].col + '"/>'; return; }
-    var p0 = pt(a, 96), p1 = pt(a + da, 96);
-    s += '<path fill="' + CATS[k].col + '" d="M100 100 L' + p0[0].toFixed(2) + ' ' + p0[1].toFixed(2)
-      + ' A96 96 0 ' + (da > 180 ? 1 : 0) + ' 1 ' + p1[0].toFixed(2) + ' ' + p1[1].toFixed(2) + ' Z"><title>'
-      + esc(CATS[k].nome) + ': ' + fk(v) + ' kWh</title></path>';
+    s += slicePath(a, da, CATS[k].col, esc(k === "altro" && vals.__partial ? "Altro e non misurato" : CATS[k].nome) + ': ' + fk(v) + ' kWh');
+    if (k === "clima" && sub > 0) {
+      var ds = Math.min(da, sub / tot * 360);
+      s += slicePath(a, ds, COL_INT, 'di cui piano interrato: ' + fk(sub) + ' kWh').replace('<path ', '<path class="sub" ');
+    }
     a += da;
   });
   return s + "</svg>";
 }
 
+/* le fette da disegnare: senza le categorie che non hanno nessun
+   dispositivo coperto (i loro kWh sono già in «altro») */
+function pieVals(s) {
+  var v = {};
+  CAT_ORD.forEach(function (k) { v[k] = s.hidden && s.hidden[k] ? 0 : s.cat[k]; });
+  v.__partial = !!s.partial;
+  return v;
+}
+function unitLab(u) { return /^\d{4}$/.test(u) ? "nel " + u : "in " + mLong(u).toLowerCase(); }
+
 function piePane(s, nMesi) {
   var h = '<div class="pane"><h3>Dove vanno i kWh</h3>';
   if (!s.nComplete) {
-    h += '<p class="lead">La torta ha bisogno di due cose per lo stesso mese: i kWh dei dispositivi e il consumo totale dal report del fotovoltaico.</p>';
-    h += '<div class="pie">' + pie({}) + '<div class="leg"><div class="infobox">Ancora nessun mese completo in questo periodo.</div></div></div>';
+    h += '<p class="lead">La torta ha bisogno del consumo totale della casa, dal report del fotovoltaico.</p>';
+    h += '<div class="pie">' + pie({}) + '<div class="leg"><div class="infobox">In questo periodo manca il consumo totale.</div></div></div>';
     return h + '</div>';
   }
-  var tot = CAT_ORD.reduce(function (a, k) { return a + s.cat[k]; }, 0);
+  var pv = pieVals(s), tot = CAT_ORD.reduce(function (a, k) { return a + pv[k]; }, 0);
+  var withCons = s.mode === "mese" ? s.nComplete : null;
   h += '<p class="lead">' + fk(tot) + ' kWh consumati'
-    + (nMesi > 1 ? ' · ' + s.nComplete + (s.nComplete === 1 ? ' mese completo' : ' mesi completi')
-      + (s.nComplete < nMesi ? ' su ' + nMesi : '') : '') + '.</p>';
-  h += '<div class="pie">' + pie(s.cat) + '<div class="leg">';
+    + (withCons != null && nMesi > 1 ? ' · ' + withCons + (withCons === 1 ? ' mese' : ' mesi') + ' col consumo totale'
+      + (withCons < nMesi ? ' su ' + nMesi : '') : '') + '.</p>';
+  h += '<div class="pie">' + pie(pv, s.clInt) + '<div class="leg">';
   CAT_ORD.forEach(function (k) {
+    if (k !== "altro" && s.hidden[k]) return;
+    var nome = CATS[k].nome, sub = CATS[k].sub;
+    if (k === "altro" && s.partial) { nome = "Altro e non misurato"; sub = "comprende anche i dispositivi non ancora misurati in questo periodo"; }
     h += '<div class="lg"><span class="sw" style="background:' + CATS[k].col + '"></span>'
-      + '<span class="n">' + esc(CATS[k].nome) + '<small>' + esc(CATS[k].sub) + '</small></span>'
-      + '<span class="k">' + fk(s.cat[k]) + ' kWh</span><span class="pc">' + fp(s.cat[k], tot, 1) + '</span></div>';
+      + '<span class="n">' + esc(nome) + '<small>' + esc(sub) + '</small></span>'
+      + '<span class="k">' + fk(pv[k]) + ' kWh</span><span class="pc">' + fp(pv[k], tot, 1) + '</span></div>';
+    if (k === "clima" && s.clInt > 0.004) {
+      var names = devs.filter(function (d) { return d.category === "clima" && isInt(d) && s.dev[d.id] != null; })
+        .map(function (d) { return d.name.replace(/^condizionatore\s+/i, ""); });
+      h += '<div class="lg sublg"><span class="sw dot" style="background:' + COL_INT + '"></span>'
+        + '<span class="n">di cui piano interrato' + (names.length ? ' (' + esc(names.join(" + ")) + ')' : '')
+        + '<small>' + fp(s.clInt, pv.clima, 1) + ' del clima · ' + fp(s.clInt, tot, 1) + ' del totale</small></span>'
+        + '<span class="k">' + fk(s.clInt) + ' kWh</span><span class="pc">' + fp(s.clInt, tot, 1) + '</span></div>'
+        + '<div class="intnote">Il piano interrato non è isolato: senza riscaldarlo il consumo per il clima scenderebbe di ' + fk(s.clInt) + ' kWh.</div>';
+    }
   });
   h += '</div></div>';
+  /* chi non è coperto in questo periodo */
+  var inc = ["clima", "acqua", "elettro"].filter(function (c) { return s.cov[c] && s.cov[c].ok < s.cov[c].n; });
+  if (inc.length) {
+    h += '<div class="covbox">' + inc.map(function (c) {
+      var cv = s.cov[c];
+      return '<details><summary><span class="sw" style="background:' + CATS[c].col + '"></span>' + esc(CATS[c].nome) + ': '
+        + (cv.n === 1 ? 'non misurato' : 'misurati ' + cv.ok + ' su ' + cv.n)
+        + ' in questo periodo</summary><div>Mancano: ' + esc(cv.miss.join(", ")) + '. I loro kWh sono dentro «Altro e non misurato».</div></details>';
+    }).join("") + '</div>';
+  }
+  if (s.consMissing && s.consMissing.length) {
+    h += '<div class="warnbox">⚠️ Manca il consumo totale di ' + s.consMissing.map(function (k) { return mLong(k).toLowerCase(); }).join(", ")
+      + ': i dispositivi contano l\'anno intero, il consumo no, quindi «Altro» è sottostimato.</div>';
+  }
   if (s.over.length) {
-    h += '<div class="warnbox">⚠️ In ' + s.over.map(mLong).join(", ") + ' i dispositivi misurati sommano più del consumo totale della casa: «Altro» è stato messo a zero. Di solito è un kWh scritto male, o le prese contano un periodo diverso da quello dell\'inverter.</div>';
+    h += '<div class="warnbox">⚠️ ' + s.over.map(unitLab).join(", ").replace(/^./, function (c) { return c.toUpperCase(); }) + ' i dispositivi misurati sommano più del consumo totale della casa: «Altro» è stato messo a zero. Di solito è un kWh scritto male, o le prese contano un periodo diverso da quello dell\'inverter.</div>';
   }
   return h + '</div>';
 }
 
-function devPane(s) {
+function devPane(s, year) {
   var ids = Object.keys(s.dev);
-  if (!ids.length) return '<div class="pane"><h3>I dispositivi</h3><p class="lead">Nessun consumo dei dispositivi per questo periodo.</p></div>';
+  var yBtn = year != null ? '<div style="margin-top:10px"><button class="btn-ghost" data-years="' + year + '">📅 Consumi dell\'anno ' + year + '</button></div>' : '';
+  if (!ids.length) return '<div class="pane"><h3>I dispositivi</h3><p class="lead">Nessun consumo dei dispositivi per questo periodo.</p>' + yBtn + '</div>';
   var max = Math.max.apply(null, ids.map(function (i) { return s.dev[i]; })) || 1;
-  var h = '<div class="pane"><h3>I dispositivi</h3><p class="lead">Quello che le prese hanno misurato, dal più goloso.</p>';
+  var h = '<div class="pane"><h3>I dispositivi</h3><p class="lead">Quello che le prese hanno misurato, dal più goloso.'
+    + (s.mode === "anno" ? ' Su un anno vale il totale annuale, se l\'hai scritto, altrimenti la somma dei mesi.' : '') + '</p>';
+  if (s.devWarn && s.devWarn.length) {
+    h += '<div class="softwarn">' + s.devWarn.map(function (w) { return '<div>⚠ ' + esc(w) + '</div>'; }).join("") + '</div>';
+  }
   ["clima", "acqua", "elettro"].forEach(function (c) {
     var list = devs.filter(function (d) { return d.category === c && s.dev[d.id] != null; })
       .sort(function (a, b) { return s.dev[b.id] - s.dev[a.id]; });
@@ -423,14 +603,41 @@ function devPane(s) {
     h += '<div class="dg"><h4><span class="sw" style="background:' + CATS[c].col + '"></span>' + esc(CATS[c].nome)
       + '<span style="margin-left:auto">' + fk(sub) + ' kWh</span></h4>';
     list.forEach(function (d) {
-      var v = s.dev[d.id];
-      h += '<div class="dr' + (v ? '' : ' z') + '"><span>' + esc(d.name) + '</span>'
-        + '<span class="b"><i style="width:' + (v / max * 100).toFixed(1) + '%;background:' + CATS[c].col + '"></i></span>'
+      var v = s.dev[d.id], src = s.devSrc && s.devSrc[d.id];
+      var miss = s.cov[c] && s.cov[c].miss.indexOf(d.name) >= 0;
+      var tags = [];
+      if (isInt(d)) tags.push("piano interrato");
+      if (src && src.length) tags.push(src.join(" · "));
+      if (miss && d.active) tags.push("non misurato tutto il periodo");
+      h += '<div class="dr' + (v ? '' : ' z') + '"><span>' + esc(d.name) + (tags.length ? '<small>' + esc(tags.join(" · ")) + '</small>' : '') + '</span>'
+        + '<span class="b"><i style="width:' + (Math.max(0, v) / max * 100).toFixed(1) + '%;background:' + (isInt(d) && c === "clima" ? COL_INT : CATS[c].col) + '"></i></span>'
         + '<span class="k">' + fk(v) + '</span></div>';
     });
     h += '</div>';
   });
-  return h + '</div>';
+  return h + yBtn + '</div>';
+}
+
+/* «Dal lancio»: ogni dispositivo anno per anno. Un anno non coperto
+   è «—», non 0: zero vorrebbe dire spento. */
+function devYearsPane(list) {
+  var ys = [];
+  list.forEach(function (r) { var y = +mKey(r.month).slice(0, 4); if (ys.indexOf(y) < 0) ys.push(y); });
+  if (!ys.length || !devs.length) return '';
+  var h = '<div class="pane"><h3>I dispositivi anno per anno</h3><p class="lead">kWh dell\'anno: il totale annuale se c\'è (in corsivo), altrimenti la somma dei mesi. «—» vuol dire che quell\'anno il dispositivo non era misurato per intero.</p>'
+    + '<div class="tw"><table class="st dy"><thead><tr><th>Dispositivo</th>' + ys.map(function (y) { return '<th>' + y + '</th>'; }).join("") + '</tr></thead><tbody>';
+  ["clima", "acqua", "elettro"].forEach(function (c) {
+    devs.filter(function (d) { return d.category === c; }).forEach(function (d) {
+      var cells = ys.map(function (y) {
+        var yi = yearInfo(d, y, list.filter(function (r) { return mKey(r.month).slice(0, 4) === String(y); }));
+        if (!yi.covered || yi.total == null) return '<td class="g" title="' + esc(yi.n ? 'misurato solo ' + yi.n + (yi.n === 1 ? ' mese' : ' mesi') : 'non misurato') + '">—</td>';
+        return '<td' + (yi.annual != null ? ' class="an" title="annuale"' : '') + '>' + fk(yi.total, 1) + '</td>';
+      });
+      if (!cells.some(function (x) { return x.indexOf(">—<") < 0; })) return;
+      h += '<tr><td><span class="dot" style="background:' + (isInt(d) && c === "clima" ? COL_INT : CATS[c].col) + '"></span>' + esc(d.name) + '</td>' + cells.join("") + '</tr>';
+    });
+  });
+  return h + '</tbody></table></div></div>';
 }
 
 /* «1–31 ago 2026», «1 nov – 31 dic 2024», «15 dic 2024 – 14 gen 2025» */
@@ -455,10 +662,16 @@ function billRow(b, note, extraCls) {
   /* il costo medio solo se i kWh, riportati al mese, sono almeno 50 */
   if (k != null && mo > 0 && k / mo >= MIN_KWH_COSTO) r3.push('costo medio ' + fk(e / k, 3) + ' €/kWh');
   if (vp != null) r3.push('variabile ' + fk(vp, 3));
-  return '<div class="bl' + (extraCls || '') + '">'
-    + '<div class="b1"><b>' + perLab(b.period_from, b.period_to) + '</b><span class="am">' + fmtEur(e + tv) + '</span></div>'
+  /* il controllo con l'inverter: l'icona, e il dettaglio al tocco */
+  var c = billChk[b.id] || checkBill(b.kwh, b.period_from, b.period_to);
+  var ct = c.st === "ok" ? "in linea con l'inverter" : c.st === "warn" ? "da controllare" : "non verificabile";
+  return '<div class="bl' + (extraCls || '') + (c.st === "warn" ? ' bwarn' : '') + '">'
+    + '<div class="b1"><b>' + perLab(b.period_from, b.period_to)
+    + ' <button type="button" class="bchk ' + c.st + '" data-chk="' + b.id + '" title="' + ct + '" aria-label="' + ct + '">' + chkIcon(c) + '</button></b>'
+    + '<span class="am">' + fmtEur(e + tv) + '</span></div>'
     + '<div class="b2">' + r2.join(' · ') + (b.notes ? ' · ' + esc(b.notes) : '') + '</div>'
     + '<div class="b3">' + r3.join(' · ') + '</div>'
+    + '<div class="chkd ' + c.st + '" id="chk-' + b.id + '" hidden>' + esc(c.txt) + '</div>'
     + (note ? '<div class="b3">' + note + '</div>' : '')
     + '<div class="b4">' + (b.path ? '<button class="btn-ghost" data-bill-open="' + b.id + '">Apri</button>' : '')
     + '<button class="btn-ghost" data-bill-edit="' + b.id + '">Modifica</button></div>'
@@ -517,10 +730,10 @@ function sumBoxes(s) {
    arrivavano a 5 px. Ora lo disegno alla misura in cui verra' mostrato,
    cosi' 11 px restano 11 px. Sopra gli 820 px i riquadri sono due per
    riga (.two), sotto sono a tutta larghezza. */
-function chartW() {
+function chartW(full) {
   var cw = ($("body") && $("body").clientWidth) || 720;
-  var w = cw > 820 ? (cw - 18) / 2 : cw;
-  return Math.max(260, Math.min(720, Math.round(w - 38)));   // 38 = padding e bordo del riquadro
+  var w = cw > 820 && !full ? (cw - 18) / 2 : cw;
+  return Math.max(260, Math.min(full ? 1100 : 720, Math.round(w - 38)));   // 38 = padding e bordo del riquadro
 }
 function chartH(W, big) { return W < 480 ? Math.round(big * 0.86) : big; }
 /* le etichette dei mesi: «Gen» se c'e' posto, «G» se no */
@@ -575,17 +788,19 @@ function stacked(items, keys, cols, opt) {
 }
 
 function chartsPane(items) {
+  /* un periodo senza nessun dispositivo coperto resta «non suddiviso» */
   var cat = items.map(function (it) {
-    return { lab: it.lab, v: it.s.nComplete ? { clima: it.s.cat.clima, acqua: it.s.cat.acqua, elettro: it.s.cat.elettro, altro: it.s.cat.altro } : { nd: it.s.consumption || 0 } };
+    var pv = pieVals(it.s);
+    return { lab: it.lab, v: it.s.nComplete && it.s.anyCov ? { clima: pv.clima, acqua: pv.acqua, elettro: pv.elettro, altro: pv.altro } : { nd: it.s.consumption || 0 } };
   });
   var fv = items.map(function (it) {
     var c = it.s.consumption || 0, g = it.s.grid_import || 0;
     return { lab: it.lab, v: { fv: Math.max(0, c - g), rete: g }, line: it.s.pv_yield };
   });
   return '<div class="two">'
-    + '<div class="pane"><h3>I consumi, fetta per fetta</h3><p class="lead">I mesi senza i dispositivi restano grigi chiari: il totale c\'è, la divisione no.</p>'
+    + '<div class="pane"><h3>I consumi, fetta per fetta</h3><p class="lead">I periodi senza nessun dispositivo misurato restano grigi chiari: il totale c\'è, la divisione no.</p>'
     + stacked(cat, ["clima", "acqua", "elettro", "altro", "nd"], [CATS.clima.col, CATS.acqua.col, CATS.elettro.col, CATS.altro.col, "#DDCDAC"],
-      { names: ["Clima", "Acqua calda", "Elettrodomestici", "Altro", "Non suddiviso"] }) + '</div>'
+      { names: ["Clima", "Acqua calda", "Elettrodomestici", items.some(function (it) { return it.s.partial; }) ? "Altro e non misurato" : "Altro", "Non suddiviso"] }) + '</div>'
     + '<div class="pane"><h3>Sole e rete</h3><p class="lead">Da dove è arrivata l\'energia consumata, e quanta ne hanno prodotta i pannelli.</p>'
     + stacked(fv, ["fv", "rete"], [G.fv, G.grid], { names: ["Da FV", "Da rete"], line: true, lineName: "Prodotti" }) + '</div>'
     + '</div>';
@@ -596,7 +811,8 @@ function tablePane(titolo, items, totS) {
   function cells(s) {
     var c = s.consumption, g = s.grid_import;
     var fv = c != null && g != null ? Math.max(0, c - g) : null;
-    var x = function (k) { return s.nComplete ? fk(s.cat[k]) : '<span class="g">—</span>'; };
+    var pv = pieVals(s);
+    var x = function (k) { return s.nComplete && s.anyCov && !(s.hidden && s.hidden[k]) ? fk(pv[k]) : '<span class="g">—</span>'; };
     return '<td>' + fk(s.pv_yield) + '</td><td>' + fk(s.pv_self) + '</td><td>' + fk(s.pv_export) + '</td>'
       + '<td>' + fk(c) + '</td><td>' + fk(fv) + '</td><td>' + fk(g) + '</td>'
       + '<td>' + (fv != null && c ? fk(fv / c * 100, 1) + '%' : '—') + '</td>'
@@ -690,6 +906,7 @@ function render() {
     } else {
       var s = agg(r ? [r] : [], [curMonth]);
       h = sumBoxes(s) + gePanel(s)
+        + ddMonthBox(curMonth, s)
         + '<div class="two">' + piePane(s, 1) + devPane(s) + '</div>'
         + billPane(s, curMonth)
         + (r && r.notes ? '<div class="pane"><h3>Note</h3><p style="font-size:14px;line-height:1.6;white-space:pre-wrap">' + esc(r.notes) + '</p></div>' : '')
@@ -702,13 +919,14 @@ function render() {
       h = '<div class="pane"><div class="empty" style="padding:40px 10px"><div class="emo">📅</div><h3>Nessun dato nel ' + curYear + '</h3>'
         + '<p style="color:var(--ink-soft)">Quando carichi il primo mese, qui compare l\'anno intero.</p></div></div>';
     } else {
-      var sa = agg(ym, yk);
+      var sa = agg(ym, yk, "anno");
       var items = yk.map(function (k) {
         var rr = rowOf(k);
         return { lab: MESI_BREVI[+k.slice(5)], go: "m:" + k, s: agg(rr ? [rr] : [], [k]), has: !!rr || !!billAlloc[k] };
       });
       h = sumBoxes(sa) + gePanel(sa, "Gestione energia · " + curYear)
-        + '<div class="two">' + piePane(sa, ym.length) + devPane(sa) + '</div>'
+        + '<div class="two">' + piePane(sa, ym.length) + devPane(sa, curYear) + '</div>'
+        + climaPane(curYear)
         + chartsPane(items)
         + tablePane("Mese per mese", items.filter(function (i) { return i.has; }), sa)
         + billPane(sa);
@@ -722,16 +940,18 @@ function render() {
     } else {
       var first = mKey(rows[0].month);
       var allK = Object.keys(billAlloc).filter(function (k) { return k >= first; });
-      var st = agg(rows, allK);
+      var st = agg(rows, allK, "anno");
       var ys = years().slice().reverse().filter(function (y) {
         return rows.some(function (r) { return mKey(r.month).slice(0, 4) === String(y); });
       });
       var yItems = ys.map(function (y) {
-        return { lab: String(y), go: "y:" + y, s: agg(rows.filter(function (r) { return mKey(r.month).slice(0, 4) === String(y); }), monthsOfYear(y).filter(function (k) { return k >= first; })) };
+        return { lab: String(y), go: "y:" + y, s: agg(rows.filter(function (r) { return mKey(r.month).slice(0, 4) === String(y); }), monthsOfYear(y).filter(function (k) { return k >= first; }), "anno") };
       });
       var mItems = rows.map(function (r) { var k = mKey(r.month); return { lab: mShort(k) + " " + k.slice(0, 4), go: "m:" + k, s: agg([r]) }; });
       h = sumBoxes(st) + gePanel(st, "Gestione energia · dal " + mLab(first))
         + '<div class="two">' + piePane(st, rows.length) + devPane(st) + '</div>'
+        + climaPane(null)
+        + devYearsPane(rows)
         + (yItems.length > 1 ? chartsPane(yItems) : '')
         + tablePane("Anno per anno", yItems, st)
         + tablePane("Mese per mese", mItems.slice().reverse(), null)
@@ -739,6 +959,7 @@ function render() {
     }
   }
   $("body").innerHTML = h;
+  renderAlerts();
   wireBody();
   var nMesi = rows.length;
   $("hdrSub").textContent = nMesi ? nMesi + (nMesi === 1 ? " mese registrato" : " mesi registrati") : "consumi e fotovoltaico";
@@ -771,6 +992,17 @@ function wireBody() {
   document.querySelectorAll("[data-gom]").forEach(function (b) {
     b.addEventListener("click", function () { view = "mese"; curMonth = b.dataset.gom; render(); window.scrollTo({ top: 0, behavior: "smooth" }); });
   });
+  document.querySelectorAll("[data-years]").forEach(function (b) {
+    b.addEventListener("click", function (e) { e.preventDefault(); openYears(+b.dataset.years); });
+  });
+  /* il controllo della bolletta: il dettaglio si apre al tocco */
+  document.querySelectorAll("[data-chk]").forEach(function (b) {
+    b.addEventListener("click", function (e) {
+      e.preventDefault();
+      var d = document.getElementById("chk-" + b.dataset.chk);
+      if (d) d.hidden = !d.hidden;
+    });
+  });
   if ($("bAddHand")) $("bAddHand").addEventListener("click", function () { openBill(null); });
   if ($("bMore")) $("bMore").addEventListener("click", function () { showAllBills = true; render(); });
 }
@@ -797,7 +1029,10 @@ function load() {
     guard(sb.from("energy_months").select("*").order("month", { ascending: true }), "mesi"),
     guard(sb.from("energy_devices").select("*").order("sort", { ascending: true }), "dispositivi"),
     sb.from("energy_bills").select("*").order("period_from", { ascending: true }),
-    sb.from("energy_bills").select("tv_fee_eur").limit(1)
+    sb.from("energy_bills").select("tv_fee_eur").limit(1),
+    sb.from("energy_device_years").select("*"),
+    sb.from("energy_devices").select("zone,measured_from").limit(1),
+    sb.from("energy_months").select("hdd,cdd").limit(1)
   ]).then(function (res) {
     rows = res[0] || []; devs = res[1] || [];
     /* le bollette hanno una tabella loro (schema13): se manca, la pagina
@@ -805,7 +1040,18 @@ function load() {
     billsMissing = !!res[2].error;
     bills = res[2].error ? [] : (res[2].data || []);
     tvMissing = !billsMissing && !!res[3].error;
+    /* schema15: annuali, zona, «misurato dal», gradi giorno. Se manca,
+       la pagina funziona come prima e lo dice */
+    dyMissing = !!res[4].error;
+    devYears = {};
+    (res[4].data || []).forEach(function (x) {
+      (devYears[x.year] || (devYears[x.year] = {}))[x.device_id] = x;
+    });
+    devColsMissing = !!res[5].error;
+    ddColsMissing = !!res[6].error;
+    computeFirstSeen();
     computeAlloc();
+    computeBillChecks();
     if (!curMonth) curMonth = rows.length ? mKey(rows[rows.length - 1].month) : thisMonth();
     if (!curYear) curYear = +curMonth.slice(0, 4);
     setStatus("ok", rows.length
@@ -813,7 +1059,9 @@ function load() {
       : "Nessun mese ancora. Si comincia a gennaio 2027");
     if (billsMissing) setStatus("warn", "Per le bollette esegui <b>database/schema13.sql</b> su Supabase");
     else if (tvMissing) setStatus("warn", "Per il canone RAI esegui <b>database/schema14.sql</b> su Supabase");
+    else if (dyMissing || devColsMissing || ddColsMissing) setStatus("warn", "Per consumi annuali, piano interrato e gradi giorno esegui <b>database/schema15.sql</b> su Supabase");
     render();
+    loadTemps();
   }).catch(function (e) {
     var msg = String(e && e.message || "");
     if (/energy_|relation|does not exist|schema cache/i.test(msg)) {
@@ -1301,14 +1549,29 @@ $("dX").addEventListener("click", function () { $("dModal").hidden = true; });
 $("dCanc").addEventListener("click", function () { $("dModal").hidden = true; });
 function drawDevs() {
   $("dList").innerHTML = dEdit.map(function (d, i) {
-    return '<div class="mdev' + (d.active ? '' : ' off') + '">'
+    var mf = d.measured_from ? String(d.measured_from).slice(0, 7) : "";
+    var seen = d.id && !mf && firstSeen[d.id] ? 'vuoto = dal primo dato (' + mLab(firstSeen[d.id]) + ')' : (mf ? '' : 'vuoto = non ancora misurato');
+    return '<div class="mdevw' + (d.active ? '' : ' off') + '"><div class="mdev' + (d.active ? '' : ' off') + '">'
       + '<input type="text" data-i="' + i + '" data-f="name" value="' + esc(d.name) + '" placeholder="Nome">'
       + '<select data-i="' + i + '" data-f="category">'
       + ["clima", "acqua", "elettro"].map(function (c) { return '<option value="' + c + '"' + (d.category === c ? ' selected' : '') + '>' + (c === "clima" ? "Clima" : c === "acqua" ? "Acqua calda" : "Elettrodomestici") + '</option>'; }).join("")
-      + '</select><button type="button" data-t="' + i + '" title="' + (d.active ? 'Metti in pausa' : 'Riattiva') + '">' + (d.active ? '⏸' : '▶') + '</button></div>';
+      + '</select><button type="button" data-t="' + i + '" title="' + (d.active ? 'Metti in pausa' : 'Riattiva') + '">' + (d.active ? '⏸' : '▶') + '</button></div>'
+      + (devColsMissing ? '' : '<div class="mdev2">'
+        + '<label><span>Zona</span><select data-i="' + i + '" data-f="zone">'
+        + '<option value=""' + (d.zone ? '' : ' selected') + '>casa</option><option value="interrato"' + (d.zone === "interrato" ? ' selected' : '') + '>piano interrato</option></select></label>'
+        + '<label><span>Misurato dal</span><input type="month" data-i="' + i + '" data-f="measured_from" value="' + mf + '"></label>'
+        + (seen ? '<small>' + esc(seen) + '</small>' : '')
+        + '</div>')
+      + '</div>';
   }).join("");
   document.querySelectorAll("#dList [data-f]").forEach(function (el) {
-    el.addEventListener("input", function () { dEdit[+el.dataset.i][el.dataset.f] = el.value; });
+    var set = function () {
+      var v = el.value;
+      if (el.dataset.f === "measured_from") v = v ? v.slice(0, 7) + "-01" : null;
+      if (el.dataset.f === "zone") v = v || null;
+      dEdit[+el.dataset.i][el.dataset.f] = v;
+    };
+    el.addEventListener("input", set); el.addEventListener("change", set);
   });
   document.querySelectorAll("#dList [data-t]").forEach(function (el) {
     el.addEventListener("click", function () { var d = dEdit[+el.dataset.t]; d.active = !d.active; drawDevs(); });
@@ -1316,15 +1579,17 @@ function drawDevs() {
 }
 $("dAdd").addEventListener("click", function () {
   var mx = dEdit.reduce(function (a, d) { return Math.max(a, d.sort || 0); }, 0);
-  dEdit.push({ name: "", category: "elettro", active: true, sort: mx + 10 });
+  dEdit.push({ name: "", category: "elettro", active: true, sort: mx + 10, zone: null, measured_from: null });
   drawDevs();
-  var ins = document.querySelectorAll("#dList input"); ins[ins.length - 1].focus();
+  var ins = document.querySelectorAll('#dList input[data-f="name"]'); ins[ins.length - 1].focus();
 });
 $("dSave").addEventListener("click", function () {
   var ex = [], nw = [];
   dEdit.forEach(function (d) {
     var name = String(d.name || "").trim(); if (!name) return;
     var o = { name: name, category: d.category, active: !!d.active, sort: d.sort || 0 };
+    /* zona e «misurato dal» solo se il database li ha (schema15) */
+    if (!devColsMissing) { o.zone = d.zone || null; o.measured_from = d.measured_from ? String(d.measured_from).slice(0, 10) : null; }
     if (d.id) { o.id = d.id; ex.push(o); } else nw.push(o);
   });
   var b = $("dSave"); b.disabled = true;
@@ -1567,6 +1832,13 @@ function readBills(fl) {
 }
 
 function bbComplete(r) { return okPeriod(r.from, r.to) && r.eur != null; }
+/* nell'anteprima: si vede subito se una bolletta nuova non torna con l'inverter */
+function bbChk(r) {
+  if (!r.chk) return '';
+  var c = r.chk;
+  return '<b class="bbc ' + c.st + '" title="' + esc(c.txt) + '">' + chkIcon(c) + ' '
+    + (c.st === "ok" ? "in linea" : c.st === "warn" ? (c.diff > 0 ? "+" : "−") + circa(c.diff) + " kWh" : "non verificabile") + '</b>';
+}
 
 function drawBulk() {
   var on = bb.filter(function (r) { return r.on; });
@@ -1575,10 +1847,11 @@ function drawBulk() {
   var totTv = ready.reduce(function (a, r) { return a + (r.tv || 0); }, 0);
   $("bbMsg").innerHTML = '<div class="infobox" style="margin-top:0"><b>' + bb.length + (bb.length === 1 ? ' file' : ' file') + '</b>. '
     + 'Controlla periodo, importi e kWh: li ho letti io, e una bolletta impaginata in modo strano può ingannarmi. '
-    + '«Energia» è il totale della bolletta senza canone RAI, che va nella sua colonna. Il periodo decide in quali mesi finisce la spesa. I kWh sono facoltativi: se mancano uso il prelievo dalla rete letto dall\'inverter.</div>'
+    + '«Energia» è il totale della bolletta senza canone RAI, che va nella sua colonna. Il periodo decide in quali mesi finisce la spesa. I kWh sono facoltativi: se mancano uso il prelievo dalla rete letto dall\'inverter. ✓/⚠ confronta i kWh fatturati con il prelievo letto dall\'inverter nello stesso periodo.</div>'
     + (miss ? '<div class="warnbox">' + miss + (miss === 1 ? ' bolletta spuntata è incompleta' : ' bollette spuntate sono incomplete') + ': servono almeno il periodo e l\'importo.</div>' : '');
   var h = '<div class="bbrow h"><span></span><span>File</span><span>Dal</span><span>Al</span><span>Energia €</span><span>Canone €</span><span>kWh</span><span>Mesi</span></div>';
   bb.forEach(function (r, i) {
+    r.chk = r.from && r.to ? checkBill(r.kwh, r.from, r.to) : null;
     var inc = r.on && !bbComplete(r);
     h += '<div class="bbrow' + (r.on ? '' : ' skip') + (inc ? ' inc' : '') + '" data-i="' + i + '">'
       + '<button type="button" class="ck" data-t="' + i + '">✓</button>'
@@ -1590,7 +1863,8 @@ function drawBulk() {
       + '<label class="bc"><i>Energia €</i><input type="text" inputmode="decimal" data-i="' + i + '" data-f="eur" value="' + inStr(r.eur) + '"></label>'
       + '<label class="bc"><i>Canone €</i><input type="text" inputmode="decimal" data-i="' + i + '" data-f="tv" value="' + inStr(r.tv) + '"' + (tvMissing ? ' disabled title="Esegui schema14.sql"' : '') + '></label>'
       + '<label class="bc"><i>kWh</i><input type="text" inputmode="decimal" data-i="' + i + '" data-f="kwh" value="' + inStr(r.kwh) + '"></label>'
-      + '<span class="ml" id="bbml' + i + '"><i>Mesi</i>' + perLab(r.from, r.to) + '</span></div>';
+      + '<span class="ml" id="bbml' + i + '"><i>Mesi</i>' + perLab(r.from, r.to) + bbChk(r) + '</span>'
+      + (r.chk && r.chk.st === "warn" ? '<span class="bbwarn">⚠ ' + esc(r.chk.txt) + '</span>' : '') + '</div>';
   });
   $("bbPv").innerHTML = h; $("bbPv").hidden = false; $("bbFoot").hidden = false;
   $("bbOk").textContent = ready.length ? "Salva " + ready.length + (ready.length === 1 ? " bolletta" : " bollette") + " · " + fmtEur(tot) + (totTv > 0.004 ? " + " + fmtEur(totTv) + " canone = " + fmtEur(tot + totTv) : "") : "Niente da salvare";
@@ -1657,6 +1931,7 @@ function openBill(id) {
   $("bNotes").value = b && b.notes || "";
   $("bFileName").textContent = b && b.path ? (b.file_name || "file caricato") + ". Sceglierne un altro lo sostituisce." : "Nessun file";
   $("bDel").hidden = !b;
+  drawBillChk();
   $("bModal").hidden = false;
 }
 $("bX").addEventListener("click", function () { $("bModal").hidden = true; });
@@ -1674,6 +1949,7 @@ $("bFile").addEventListener("change", function () {
       if (p.tvFee && !$("bTv").value) $("bTv").value = inStr(p.tvFee);
       if (p.kwh != null && !$("bKwh").value) $("bKwh").value = inStr(p.kwh);
       if (p.supplier && !$("bSup").value) $("bSup").value = p.supplier;
+      drawBillChk();
       $("bFileName").innerHTML = esc(f.name) + (p.found.length ? ' · <b style="color:var(--rust)">letti ' + p.found.join(", ") + ': controlla</b>' : '');
     }).catch(function () { $("bFileName").textContent = f.name; });
   }
@@ -1854,6 +2130,7 @@ function spesaView() {
   /* l'archivio */
   h += '<div class="pane"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:6px"><h3 style="flex:1">L\'archivio delle bollette</h3>'
     + '<button class="btn-ghost" id="bAddHand">＋ A mano</button><button class="btn" data-bulk="1">🧾 Carica bollette</button></div>'
+    + '<p class="lead" style="margin:0">✓ in linea con l\'inverter · ⚠ da controllare · ? non verificabile. Tocca l\'icona per il dettaglio. ' + esc(chkFoot()) + '</p>'
     + '<div class="blist">' + bills.slice().reverse().map(function (b, bi) {
       return billRow(b, '', bi >= 12 && !showAllBills ? ' more' : '');
     }).join("") + '</div>'
@@ -1866,6 +2143,448 @@ var showAllBills = false;
 /* chiusura delle finestre toccando fuori */
 ["bbModal", "bModal"].forEach(function (id) {
   $(id).addEventListener("click", function (e) { if (e.target === $(id) && id !== "bbModal") $(id).hidden = true; });
+});
+
+/* =====================================================================
+   D · IL CONTROLLO DELLE BOLLETTE
+   kWh fatturati contro il prelievo dalla rete letto dall'inverter, sul
+   periodo intero della bolletta (dal mese di period_from a quello di
+   period_to). NON la ripartizione per giorni di computeAlloc(): con le
+   bimestrali dà differenze finte di centinaia di kWh al mese.
+   La bolletta è sempre un po' più alta (perdite che l'inverter non
+   vede): atteso = inverter × (1 + k) + f × mesi, con k e f ricavati
+   dalle bollette stesse.
+   ===================================================================== */
+var chk = { k: 0.015, f: 2, n: 0, how: "valori tipici" };
+var billChk = {};    // id bolletta → esito
+
+function billInv(from, to) {
+  if (!from || !to) return null;
+  var a = mKey(from), b = mKey(to);
+  if (b < a) return null;
+  var sum = 0, n = 0;
+  for (var k = a; k <= b; k = mAdd(k, 1)) {
+    var r = rowOf(k), v = r ? num(r.grid_import) : null;
+    if (v == null) return { missing: k };
+    sum += v; n++;
+  }
+  return { inv: sum, mo: n };
+}
+function fitChk() {
+  var pts = [];
+  bills.forEach(function (b) {
+    var kwh = num(b.kwh), x = billInv(b.period_from, b.period_to);
+    if (kwh == null || kwh < 50 || !x || x.missing) return;
+    pts.push({ y: kwh - x.inv, a: x.inv, b: x.mo });
+  });
+  /* minimi quadrati senza intercetta: (fatturati − inverter) = k·inverter + f·mesi */
+  function solve(p) {
+    var aa = 0, ab = 0, bb2 = 0, ay = 0, by = 0;
+    p.forEach(function (q) { aa += q.a * q.a; ab += q.a * q.b; bb2 += q.b * q.b; ay += q.a * q.y; by += q.b * q.y; });
+    var det = aa * bb2 - ab * ab;
+    if (Math.abs(det) < 1e-9) return null;
+    return { k: (ay * bb2 - by * ab) / det, f: (aa * by - ab * ay) / det };
+  }
+  var r = pts.length >= 6 ? solve(pts) : null;
+  if (r) {
+    /* un conguaglio non deve spostare la regola per tutte: tolgo i punti
+       fuori soglia e rifaccio il conto una volta */
+    var keep = pts.filter(function (q) {
+      var exp = q.a * (1 + r.k) + r.f * q.b;
+      return Math.abs(q.a + q.y - exp) <= Math.max(15 * q.b, 0.05 * exp);
+    });
+    if (keep.length >= 6 && keep.length < pts.length) r = solve(keep) || r;
+  }
+  if (r && r.k > -0.02 && r.k < 0.1 && r.f > -10 && r.f < 20) chk = { k: r.k, f: r.f, n: pts.length, how: "ricavati da " + pts.length + " bollette" };
+  else chk = { k: 0.015, f: 2, n: pts.length, how: "valori tipici (" + (pts.length < 6 ? "meno di 6 bollette confrontabili" : "conto poco credibile") + ")" };
+}
+function circa(x) { var a = Math.abs(x); return fk(a >= 100 ? Math.round(a / 10) * 10 : Math.round(a), 0); }
+/* esito: st "ok" | "warn" | "nv" (non verificabile) */
+function checkBill(kwh, from, to) {
+  kwh = num(kwh);
+  if (!from || !to) return { st: "nv", txt: "Non verificabile: manca il periodo." };
+  if (kwh == null) return { st: "nv", txt: "Non verificabile: la bolletta non ha i kWh fatturati." };
+  var x = billInv(from, to);
+  if (!x) return { st: "nv", txt: "Non verificabile: il periodo non torna." };
+  if (x.missing) return { st: "nv", txt: "Non verificabile: manca il prelievo dalla rete di " + mLong(x.missing).toLowerCase() + "." };
+  var exp = x.inv * (1 + chk.k) + chk.f * x.mo, diff = kwh - exp, thr = Math.max(15 * x.mo, 0.05 * exp);
+  var o = { st: Math.abs(diff) <= thr ? "ok" : "warn", inv: x.inv, mo: x.mo, exp: exp, diff: diff, kwh: kwh };
+  var base = "Fatturati " + fk(kwh, 0) + " kWh, l'inverter ne ha letti " + fk(x.inv, 1);
+  if (o.st === "ok") o.txt = "In linea. " + base + " (atteso ≈ " + fk(exp, 0) + (Math.round(diff) ? ", differenza " + (diff > 0 ? "+" : "−") + fk(Math.abs(diff), 0) + " kWh" : "") + ").";
+  else o.txt = base + ": circa " + circa(diff) + " kWh " + (diff > 0 ? "in più" : "in meno") + " del normale. Controlla se la lettura è stimata o se c'è un conguaglio.";
+  return o;
+}
+function computeBillChecks() {
+  fitChk();
+  billChk = {};
+  bills.forEach(function (b) { billChk[b.id] = checkBill(b.kwh, b.period_from, b.period_to); });
+}
+function chkIcon(c) { return c.st === "ok" ? "✓" : c.st === "warn" ? "⚠" : "?"; }
+function chkFoot() {
+  return "Il confronto è sul periodo intero: atteso = inverter × " + fk(1 + chk.k, 3) + " + " + fk(chk.f, 1) + " kWh al mese (" + chk.how + "). "
+    + "In linea fino a 15 kWh al mese o al 5%.";
+}
+
+function renderAlerts() {
+  var el = $("alerts"); if (!el) return;
+  var w = bills.filter(function (b) { return billChk[b.id] && billChk[b.id].st === "warn"; });
+  if (!w.length) { el.innerHTML = ""; return; }
+  el.innerHTML = '<div class="warnbox" style="margin:0 0 14px">⚠️ <b>' + w.length + (w.length === 1 ? ' bolletta da controllare' : ' bollette da controllare') + '</b>: '
+    + w.map(function (b) { var c = billChk[b.id]; return perLab(b.period_from, b.period_to) + ' (' + (c.diff > 0 ? '+' : '−') + circa(c.diff) + ' kWh)'; }).join(", ")
+    + '. <a href="#" id="alGo" style="color:var(--rust);font-weight:700">Apri l\'archivio</a></div>';
+  $("alGo").addEventListener("click", function (e) {
+    e.preventDefault(); view = "spesa"; showAllBills = true; render(); window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+}
+
+/* la finestra della bolletta: il controllo si aggiorna mentre scrivi */
+function drawBillChk() {
+  var el = $("bChk"); if (!el) return;
+  var c = checkBill($("bKwh").value, $("bFrom").value, $("bTo").value);
+  el.className = "chkbox " + c.st;
+  el.innerHTML = '<b>' + chkIcon(c) + ' ' + (c.st === "ok" ? "In linea con l'inverter" : c.st === "warn" ? "Da controllare" : "Non verificabile") + '</b><span>' + esc(c.txt) + '</span>';
+}
+$("bModal").addEventListener("input", drawBillChk);
+$("bModal").addEventListener("change", drawBillChk);
+
+/* =====================================================================
+   E · GLI INVERNI A CONFRONTO: GRADI GIORNO
+   Bruino (TO), zona climatica E. Gradi giorno di riscaldamento, base
+   20 °C: somma di max(0, 20 − media del giorno). Di raffrescamento,
+   base 24 °C: somma di max(0, media − 24). Temperature dall'archivio
+   gratuito di Open-Meteo; i mesi chiusi si salvano in energy_months
+   (hdd, cdd), il mese in corso resta solo in memoria.
+   ===================================================================== */
+var LAT = 45.02, LON = 7.47;
+var ddMem = {};          // "2026-12" → { hdd, cdd, days, full } scaricati adesso
+var ddState = "";        // "" | "loading" | "ok" | "fail"
+var ddColsMissing = false;
+var WINTER = [10, 11, 12, 1, 2, 3, 4], SUMMER = [6, 7, 8, 9];
+var MIN_DD = 30;         // sotto questi gradi giorno il rapporto kWh/GG non vuol dire niente
+var MESI_MIN = ["", "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
+
+function daysIn(k) { return new Date(+k.slice(0, 4), +k.slice(5), 0).getDate(); }
+function isoDay(d) { return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+function ddOf(k) {
+  var r = rowOf(k);
+  if (r && num(r.hdd) != null) return { hdd: num(r.hdd), cdd: num(r.cdd) || 0, full: true, days: daysIn(k) };
+  return ddMem[k] || null;
+}
+function loadTemps() {
+  if (ddState === "loading") return;
+  var cur = thisMonth();
+  var need = rows.map(function (r) { return mKey(r.month); }).filter(function (k) {
+    if (k > cur) return false;
+    var d = ddOf(k);
+    return !d || !d.full;
+  });
+  if (need.indexOf(cur) < 0 && !(ddMem[cur] && ddState === "ok")) need.push(cur);
+  need.sort();
+  if (!need.length) return;
+  var y = new Date(); y.setDate(y.getDate() - 1);
+  var end = isoDay(y), start = need[0] + "-01";
+  if (start > end) return;   // il primo del mese: ancora niente
+  ddState = "loading";
+  function url(e) {
+    return "https://archive-api.open-meteo.com/v1/archive?latitude=" + LAT + "&longitude=" + LON
+      + "&daily=temperature_2m_mean&timezone=Europe%2FRome&start_date=" + start + "&end_date=" + e;
+  }
+  function get(e, again) {
+    return fetch(url(e)).then(function (res) { return res.json(); }).then(function (j) {
+      /* se l'archivio non arriva ancora a ieri lo dice («out of allowed
+         range … to AAAA-MM-GG»): riprovo una volta fino a quella data */
+      if (j && j.error) {
+        var m = String(j.reason || "").match(/to (\d{4}-\d{2}-\d{2})/);
+        if (again && m && m[1] >= start) return get(m[1], false);
+        throw new Error(j.reason || "errore");
+      }
+      return j;
+    });
+  }
+  get(end, true).then(function (j) {
+    var t = j.daily && j.daily.time || [], v = j.daily && j.daily.temperature_2m_mean || [], by = {};
+    t.forEach(function (d, i) {
+      if (v[i] == null) return;
+      var k = d.slice(0, 7), o = by[k] || (by[k] = { hdd: 0, cdd: 0, days: 0 });
+      o.hdd += Math.max(0, 20 - v[i]); o.cdd += Math.max(0, v[i] - 24); o.days++;
+    });
+    var save = [];
+    Object.keys(by).forEach(function (k) {
+      var o = by[k];
+      o.hdd = Math.round(o.hdd * 10) / 10; o.cdd = Math.round(o.cdd * 10) / 10;
+      /* definitivo solo un mese chiuso con tutti i giorni: mai il mese in corso */
+      o.full = k < cur && o.days === daysIn(k);
+      ddMem[k] = o;
+      var r = rowOf(k);
+      if (o.full && r && num(r.hdd) == null) save.push({ month: mDate(k), hdd: o.hdd, cdd: o.cdd });
+    });
+    ddState = "ok";
+    if (save.length && !ddColsMissing) {
+      /* solo le due colonne nuove: il resto della riga non viene toccato */
+      sb.from("energy_months").upsert(save, { onConflict: "month" }).then(function (x) {
+        if (x.error) { console.warn("gradi giorno non salvati", x.error); return; }
+        save.forEach(function (p) { var r = rowOf(mKey(p.month)); if (r) { r.hdd = p.hdd; r.cdd = p.cdd; } });
+      });
+    }
+    rerenderKeepScroll();
+  }).catch(function (e) {
+    console.warn("Open-Meteo", e);
+    ddState = "fail";
+    rerenderKeepScroll();
+  });
+}
+function rerenderKeepScroll() {
+  if (view === "spesa") return;
+  var y = window.scrollY;
+  render();
+  window.scrollTo(0, y);
+}
+
+/* «l'8%», «l'11%», «il 12%» */
+function artPct(n) { var s = fk(Math.abs(n), 0); return (/^(8|11$|11\.|11,)/.test(s) ? "l'" : "il ") + s + "%"; }
+function climaOf(r, filter) {
+  var t = 0, any = false;
+  devs.forEach(function (d) {
+    if (d.category !== "clima" || (filter && !filter(d))) return;
+    var v = mVal(r, d.id); if (v == null) return;
+    t += v; any = true;
+  });
+  return any ? t : null;
+}
+
+/* Vista Mese: i gradi giorno accanto al consumo del clima */
+function ddMonthBox(k, s) {
+  var d = ddOf(k), m = +k.slice(5);
+  if (!d) {
+    if (ddState === "fail") return '<div class="ddbox">🌡️ Temperature non disponibili, riprovo più tardi.</div>';
+    if (ddState === "loading") return '<div class="ddbox">🌡️ Carico le temperature…</div>';
+    return '';
+  }
+  var hot = SUMMER.indexOf(m) >= 0 || (m === 5 && d.cdd > d.hdd);
+  var val = hot ? d.cdd : d.hdd, key = hot ? "cdd" : "hdd";
+  var others = [];
+  rows.concat([]).forEach(function (r) {
+    var kk = mKey(r.month); if (kk === k || +kk.slice(5) !== m) return;
+    var o = ddOf(kk); if (o && o.full) others.push(o[key]);
+  });
+  Object.keys(ddMem).forEach(function (kk) {
+    if (kk === k || +kk.slice(5) !== m || rowOf(kk)) return;
+    if (ddMem[kk].full) others.push(ddMem[kk][key]);
+  });
+  var h = '<div class="ddbox">🌡️ <b>' + MESI_MIN[m] + ' ' + k.slice(0, 4) + (d.full ? '' : ' (finora, ' + d.days + (d.days === 1 ? ' giorno' : ' giorni') + ')') + ': '
+    + fk(val, 0) + (hot ? ' gradi giorno di raffrescamento' : ' gradi giorno') + '</b>';
+  if (others.length && d.full) {
+    var avg = others.reduce(function (a, x) { return a + x; }, 0) / others.length;
+    if (avg > 0) {
+      var p = (val / avg - 1) * 100;
+      h += ', ' + (Math.abs(p) < 0.5 ? 'come la media' : artPct(p) + ' ' + (hot ? (p > 0 ? 'più caldo' : 'più fresco') : (p > 0 ? 'più freddo' : 'più mite')) + ' della media')
+        + ' dei tuoi ' + MESI_MIN[m] + ' (' + others.length + (others.length === 1 ? ' altro' : ' altri') + ')';
+    }
+  }
+  var r = rowOf(k), cl = r ? climaOf(r) : null;
+  if (cl != null) {
+    h += '<br>Clima ' + fk(cl, 0) + ' kWh';
+    if (val > 0) h += ' · <b>' + fk(cl / val, 2) + ' kWh per grado giorno</b>';
+  }
+  return h + '</div>';
+}
+
+/* una stagione: le sue chiavi di mese, per inverno (ott→apr) o estate */
+function seasonOf(k, kind) {
+  var y = +k.slice(0, 4), m = +k.slice(5);
+  if (kind === "w") { if (WINTER.indexOf(m) < 0) return null; return m >= 10 ? y : y - 1; }
+  return SUMMER.indexOf(m) >= 0 ? y : null;
+}
+function seasonLab(y, kind) { return kind === "w" ? y + "/" + String(y + 1).slice(2) : String(y); }
+/* kWh clima e gradi giorno di una stagione, sui mesi dati e sui
+   dispositivi dati (quelli misurati in tutti quei mesi) */
+function seasonSum(ks, ids, key) {
+  var o = { kwh: 0, casa: 0, int: 0, dd: 0 };
+  ks.forEach(function (k) {
+    var r = rowOf(k);
+    o.dd += ddOf(k)[key];
+    ids.forEach(function (id) {
+      var d = devById(id), v = mVal(r, id) || 0;
+      o.kwh += v; if (isInt(d)) o.int += v; else o.casa += v;
+    });
+  });
+  return o;
+}
+function fullDevs(ks) {
+  return devs.filter(function (d) {
+    if (d.category !== "clima") return false;
+    var st = devStart(d);
+    return ks.length && ks.every(function (k) { return mVal(rowOf(k), d.id) != null && !!st && k >= st; });
+  }).map(function (d) { return d.id; });
+}
+function seasons(kind) {
+  var key = kind === "w" ? "hdd" : "cdd", cur = thisMonth(), by = {}, out = [];
+  rows.forEach(function (r) {
+    var k = mKey(r.month), sy = seasonOf(k, kind), d = ddOf(k);
+    if (sy == null || k >= cur || !d || !d.full) return;
+    if (climaOf(r) == null) return;
+    (by[sy] || (by[sy] = [])).push(k);
+  });
+  Object.keys(by).sort().forEach(function (sy) {
+    var ks = by[sy].sort(), ids = fullDevs(ks), o = seasonSum(ks, ids, key);
+    var all = kind === "w" ? 7 : 4;
+    /* d'estate pochi gradi giorno danno rapporti senza senso (37 kWh per
+       grado giorno con 11 GG): sotto MIN_DD niente rapporto */
+    out.push({ y: +sy, lab: seasonLab(+sy, kind), ks: ks, ids: ids, s: o, ratio: o.dd >= MIN_DD && ids.length ? o.kwh / o.dd : null, full: ks.length === all });
+  });
+  /* il confronto con la stagione prima: stessi mesi e stessi dispositivi */
+  out.forEach(function (x, i) {
+    if (!i) return;
+    var p = out[i - 1];
+    var cm = function (k) { return +k.slice(5); };
+    var common = x.ks.filter(function (k) { return p.ks.some(function (q) { return cm(q) === cm(k); }); });
+    var pk = p.ks.filter(function (q) { return common.some(function (k) { return cm(k) === cm(q); }); });
+    var ids = fullDevs(common).filter(function (id) { return fullDevs(pk).indexOf(id) >= 0; });
+    if (!common.length || !ids.length) return;
+    var a = seasonSum(common, ids, key), b = seasonSum(pk, ids, key);
+    if (!(a.dd >= MIN_DD && b.dd >= MIN_DD && b.kwh > 0)) return;
+    x.cmp = { pct: ((a.kwh / a.dd) / (b.kwh / b.dd) - 1) * 100, n: ids.length, sameMonths: common.length === x.ks.length && pk.length === p.ks.length, months: common };
+  });
+  return out;
+}
+/* «−12%» in verde se si consuma meno, «+5%» in ruggine se di più, «0%» */
+function pctHtml(p) {
+  var r = Math.round(p);
+  if (!r) return '<b>0%</b>';
+  return '<b style="color:' + (r > 0 ? 'var(--rust)' : '#3E7A4B') + '">' + (r > 0 ? '+' : '−') + fk(Math.abs(r), 0) + '%</b>';
+}
+function monthsSpan(ks) {
+  var ms = ks.map(function (k) { return MESI_BREVI[+k.slice(5)].toLowerCase(); });
+  return ms.length <= 2 ? ms.join(" e ") : ms[0] + "–" + ms[ms.length - 1];
+}
+
+function seasonChart(list) {
+  /* il riquadro degli inverni è a tutta larghezza: lo disegno a quella misura */
+  var W = chartW(true), H = chartH(W, 210), L = 40, B = 26, T = 22, R = 8;
+  lastChartW = W;
+  var max = Math.max.apply(null, list.map(function (x) { return x.ratio || 0; })) || 1;
+  var step = max > 2 ? 0.5 : max > 1 ? 0.25 : 0.1, nice = Math.ceil(max / step) * step;
+  var ph = H - B - T, pw = W - L - R, bw = pw / list.length;
+  var yv = function (v) { return T + ph - v / nice * ph; };
+  var s = '<svg class="chart" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">';
+  for (var g = 0; g <= nice + 1e-9; g += step) {
+    s += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + yv(g).toFixed(1) + '" y2="' + yv(g).toFixed(1) + '"/>'
+      + '<text class="lbl" x="' + (L - 6) + '" y="' + (yv(g) + 4).toFixed(1) + '" text-anchor="end">' + fk(g, step < 0.25 ? 1 : 2) + '</text>';
+  }
+  list.forEach(function (x, i) {
+    if (x.ratio == null) return;
+    var w = Math.min(bw * 0.58, 70), cx = L + i * bw + bw / 2, x0 = cx - w / 2;
+    var vc = x.s.casa / x.s.dd, vi = x.s.int / x.s.dd;
+    s += '<rect x="' + x0.toFixed(1) + '" y="' + yv(vc).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + (yv(0) - yv(vc)).toFixed(1) + '" fill="' + CATS.clima.col + '"' + (x.full ? '' : ' fill-opacity=".55"') + '><title>' + x.lab + ' · casa: ' + fk(vc, 2) + ' kWh/GG</title></rect>'
+      + '<rect x="' + x0.toFixed(1) + '" y="' + yv(vc + vi).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + (yv(vc) - yv(vc + vi)).toFixed(1) + '" fill="' + COL_INT + '"' + (x.full ? '' : ' fill-opacity=".55"') + '><title>' + x.lab + ' · piano interrato: ' + fk(vi, 2) + ' kWh/GG</title></rect>'
+      + '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (yv(x.ratio) - 6).toFixed(1) + '" text-anchor="middle" style="font-weight:700;fill:var(--ink)">' + fk(x.ratio, 2) + '</text>'
+      + '<text class="lbl" x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle">' + x.lab + (x.full ? '' : '*') + '</text>';
+  });
+  return s + '</svg><div class="keys"><span><i style="background:' + CATS.clima.col + '"></i>Casa</span><span><i style="background:' + COL_INT + '"></i>Piano interrato</span>'
+    + (list.some(function (x) { return !x.full; }) ? '<span>* stagione incompleta</span>' : '') + '</div>';
+}
+
+function seasonTable(list, kind, hlYear) {
+  var unit = kind === "w" ? "GG" : "GG raffr.";
+  var h = '<div class="tw"><table class="st ss"><thead><tr><th>' + (kind === "w" ? "Inverno" : "Estate") + '</th><th>Mesi</th><th>' + unit + '</th><th>kWh clima</th><th>kWh/GG</th><th>casa</th><th>interrato</th><th>Δ a parità<br>di clima</th></tr></thead><tbody>';
+  list.slice().reverse().forEach(function (x) {
+    var hl = hlYear != null && (x.y === hlYear || (kind === "w" && x.y === hlYear - 1));
+    h += '<tr class="' + (hl ? 'hl' : '') + '"><td><b>' + x.lab + '</b><small>' + x.ids.length + (x.ids.length === 1 ? ' dispositivo' : ' dispositivi') + '</small></td>'
+      + '<td>' + (x.full ? 'tutti' : monthsSpan(x.ks)) + '</td><td>' + fk(x.s.dd, 0) + '</td><td>' + fk(x.s.kwh, 0) + '</td>'
+      + '<td><b>' + (x.ratio != null ? fk(x.ratio, 2) : '—') + '</b></td>'
+      + '<td>' + (x.ratio != null ? fk(x.s.casa / x.s.dd, 2) : '—') + '</td><td>' + (x.ratio != null ? fk(x.s.int / x.s.dd, 2) : '—') + '</td>'
+      + '<td>' + (x.cmp ? pctHtml(x.cmp.pct) : '—') + '</td></tr>';
+  });
+  return h + '</tbody></table></div>';
+}
+
+function climaPane(hlYear) {
+  var h = '<div class="pane"><h3>🌡️ Inverni a confronto</h3>';
+  var w = seasons("w");
+  if (!w.length) {
+    if (ddState === "fail") return h + '<p class="lead" style="margin:0">Temperature non disponibili, riprovo più tardi.</p></div>';
+    if (ddState === "loading" || ddState === "") return h + '<p class="lead" style="margin:0">Carico le temperature…</p></div>';
+    return h + '<p class="lead" style="margin:0">Servono i kWh mensili del clima nei mesi da ottobre ad aprile.</p></div>';
+  }
+  /* la frase chiave: l'ultima stagione */
+  var last = w[w.length - 1], key = "";
+  var inCorso = !last.full && thisMonth() <= (last.y + 1) + "-04";
+  key = 'Inverno ' + last.lab + (last.full ? '' : ' (' + monthsSpan(last.ks) + (inCorso ? ', finora' : '') + ')') + ': <b>' + fk(last.ratio, 2) + ' kWh per grado giorno</b>';
+  if (last.cmp) {
+    key += ', ' + pctHtml(last.cmp.pct) + ' rispetto '
+      + (last.cmp.sameMonths ? 'al ' : 'agli stessi mesi del ') + w[w.length - 2].lab + ' a parità di freddo';
+    if (last.cmp.n !== last.ids.length) key += ' <span class="kn">(confronto sui ' + last.cmp.n + ' dispositivi misurati in entrambe)</span>';
+  }
+  h += '<p class="lead">Il consumo del clima diviso per i gradi giorno: quanto freddo ha fatto. Così un inverno mite e uno rigido si possono confrontare. Ottobre–aprile, solo i mesi chiusi.</p>'
+    + '<div class="keyline">' + key + '.</div>'
+    + seasonChart(w) + seasonTable(w, "w", hlYear);
+  var s = seasons("s").filter(function (x) { return x.s.kwh >= 50 && x.s.dd > 0; });
+  if (s.some(function (x) { return x.ratio != null; })) {
+    h += '<h4 class="sh4">☀️ Estati a confronto</h4><p class="lead">Giugno–settembre, con i gradi giorno di raffrescamento (base 24 °C). Sotto i ' + MIN_DD + ' gradi giorno il rapporto non ha senso e non lo mostro.</p>' + seasonTable(s, "s", hlYear);
+  }
+  if (ddState === "fail") h += '<div class="infobox">Le temperature dei mesi più recenti non sono disponibili, riprovo più tardi.</div>';
+  h += '<div class="infobox">Gradi giorno di Bruino (lat 45,02, lon 7,47) dall\'archivio di Open-Meteo, base 20 °C come la norma italiana. Il confronto fra due stagioni usa gli stessi mesi e solo i dispositivi misurati in entrambe.</div>';
+  return h + '</div>';
+}
+
+/* =====================================================================
+   A · LA FINESTRA «CONSUMI DELL'ANNO»
+   ===================================================================== */
+var yYear = null;
+function openYears(y) {
+  if (dyMissing) { toast("Prima esegui database/schema15.sql su Supabase"); return; }
+  var ys = years();
+  Object.keys(devYears).forEach(function (k) { if (ys.indexOf(+k) < 0) ys.push(+k); });
+  ys.sort(function (a, b) { return b - a; });
+  y = y || (view === "anno" ? curYear : ys[0]);
+  if (ys.indexOf(y) < 0) ys.unshift(y);
+  $("ySel").innerHTML = ys.map(function (x) { return '<option' + (x === y ? ' selected' : '') + '>' + x + '</option>'; }).join("");
+  fillYears(y);
+  $("yModal").hidden = false;
+}
+function fillYears(y) {
+  yYear = y;
+  var yr = rows.filter(function (r) { return mKey(r.month).slice(0, 4) === String(y); });
+  var h = "";
+  ["clima", "acqua", "elettro"].forEach(function (c) {
+    var list = devs.filter(function (d) { return d.category === c && (d.active || annualOf(y, d.id) != null); });
+    if (!list.length) return;
+    h += '<div class="dg"><h4><span class="sw" style="background:' + CATS[c].col + '"></span>' + esc(CATS[c].nome) + '</h4>';
+    list.forEach(function (d) {
+      var yi = yearInfo(d, y, yr), a = annualOf(y, d.id);
+      var from = yi.n ? 'dai mesi: ' + fk(yi.months, 1) + ' kWh · ' + yi.n + (yi.n === 1 ? ' mese' : ' mesi') : 'dai mesi: nessun dato';
+      h += '<label class="yin"><span class="nm">' + esc(d.name) + '<small>' + from + '</small></span>'
+        + '<input type="text" inputmode="decimal" data-ydev="' + d.id + '" placeholder="kWh" value="' + inStr(a) + '"></label>';
+    });
+    h += '</div>';
+  });
+  $("yList").innerHTML = h || '<p class="orig">Nessun dispositivo attivo.</p>';
+}
+$("ySel").addEventListener("change", function () { fillYears(+$("ySel").value); });
+$("yX").addEventListener("click", function () { $("yModal").hidden = true; });
+$("yCanc").addEventListener("click", function () { $("yModal").hidden = true; });
+$("yModal").addEventListener("click", function (e) { if (e.target === $("yModal")) $("yModal").hidden = true; });
+$("dYears").addEventListener("click", function () { $("dModal").hidden = true; openYears(view === "anno" ? curYear : null); });
+$("ySave").addEventListener("click", function () {
+  var y = yYear, up = [], del = [], bad = [];
+  document.querySelectorAll("#yList input[data-ydev]").forEach(function (i) {
+    var id = i.dataset.ydev, raw = i.value.trim(), v = num(raw), ex = devYears[y] && devYears[y][id];
+    if (!raw) { if (ex) del.push(ex.id); return; }   // vuoto = cancella la riga annuale
+    if (v == null || v < 0) { bad.push(i); return; }
+    if (!ex || Math.abs(num(ex.kwh) - v) > 0.004) up.push({ year: y, device_id: id, kwh: r2(v) });
+  });
+  if (bad.length) { bad[0].focus(); toast("Controlla i kWh scritti"); return; }
+  if (!up.length && !del.length) { $("yModal").hidden = true; return; }
+  var b = $("ySave"); b.disabled = true; b.textContent = "Salvo…";
+  var p = up.length ? guard(sb.from("energy_device_years").upsert(up, { onConflict: "year,device_id" }), "consumi annuali") : Promise.resolve();
+  p.then(function () {
+    return del.length ? guard(sb.from("energy_device_years").delete().in("id", del), "cancella annuali") : null;
+  }).then(function () {
+    toast("Consumi del " + y + " salvati");
+    $("yModal").hidden = true;
+    view = "anno"; curYear = y;
+    return load();
+  }).catch(function () { }).then(function () { b.disabled = false; b.textContent = "Salva"; });
 });
 
 requireAuth().then(load);

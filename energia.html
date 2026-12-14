@@ -279,6 +279,77 @@
   .mdev input, .mdev select { padding: 9px 10px; border: 1px solid var(--paper-edge); border-radius: 10px; background: var(--field); color: var(--ink); font-size: 15px; width: 100%; }
   .mdev.off input { text-decoration: line-through; opacity: .55; }
   .mdev button { width: 40px; height: 38px; border-radius: 10px; border: 1px solid var(--paper-edge); font-size: 15px; }
+
+  /* ---------- schema15: annuali, piano interrato, copertura, bollette, gradi giorno ---------- */
+  .pie svg path.sub { stroke-width: 1; }
+  .lg.sublg { border-bottom: none; padding: 2px 0 4px 18px; grid-template-columns: 10px 1fr auto 52px; font-size: 12.5px; }
+  .lg .sw.dot { width: 10px; height: 10px; border-radius: 50%; }
+  .lg.sublg .n { font-weight: 600; }
+  .intnote { font-size: 12px; line-height: 1.45; color: var(--ink-soft); padding: 0 0 9px 18px; border-bottom: 1px solid var(--paper-edge); }
+  .covbox { margin-top: 12px; display: grid; gap: 6px; }
+  .covbox details { background: var(--paper-soft); border-radius: 10px; padding: 8px 11px; font-size: 12.5px; }
+  .covbox summary { cursor: pointer; font-weight: 600; display: flex; align-items: center; gap: 7px; list-style: none; }
+  .covbox summary::-webkit-details-marker { display: none; }
+  .covbox summary::after { content: "▾"; margin-left: auto; color: var(--ink-soft); }
+  .covbox details[open] summary::after { content: "▴"; }
+  .covbox .sw { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+  .covbox details > div { margin-top: 6px; color: var(--ink-soft); line-height: 1.5; }
+  .softwarn { background: color-mix(in srgb, var(--brass) 14%, transparent); border-radius: 10px; padding: 8px 11px; font-size: 12px; line-height: 1.5; color: var(--ink); margin-bottom: 10px; }
+  .dr > span:first-child { min-width: 0; }
+  .dr small { display: block; font-size: 11px; color: var(--ink-soft); line-height: 1.3; }
+  .st.dy { min-width: 0; }
+  .st.dy td:first-child { white-space: normal; min-width: 150px; }
+  .st.dy td.an { font-style: italic; }
+  .st.dy tbody tr { cursor: default; }
+  .st.dy tbody tr:hover td { background: none; }
+
+  /* controllo delle bollette */
+  .bchk { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 26px; border-radius: 99px; font-size: 13px; font-weight: 700; margin-left: 4px; vertical-align: 1px; border: 1px solid transparent; padding: 0 6px; }
+  .bchk.ok { background: color-mix(in srgb, #3E8E5A 16%, transparent); color: #2F7046; }
+  .bchk.warn { background: color-mix(in srgb, var(--rust) 16%, transparent); color: var(--rust); border-color: color-mix(in srgb, var(--rust) 40%, transparent); }
+  .bchk.nv { background: var(--paper-soft); color: var(--ink-soft); }
+  .chkd { font-size: 12px; line-height: 1.45; margin-top: 6px; padding: 7px 10px; border-radius: 9px; background: var(--paper-soft); color: var(--ink); }
+  .chkd.warn { background: color-mix(in srgb, var(--rust) 10%, transparent); color: var(--rust); }
+  .chkd[hidden] { display: none; }
+  .chkbox { border-radius: 11px; padding: 9px 12px; font-size: 12.5px; line-height: 1.45; margin: 0 0 14px; background: var(--paper-soft); color: var(--ink-soft); }
+  .chkbox b { display: block; color: var(--ink); margin-bottom: 2px; }
+  .chkbox.ok b { color: #2F7046; }
+  .chkbox.warn { background: color-mix(in srgb, var(--rust) 10%, transparent); color: var(--rust); }
+  .chkbox.warn b { color: var(--rust); }
+  .bbrow .bbc { display: block; font-size: 11.5px; margin-top: 2px; white-space: nowrap; }
+  .bbrow .bbc.ok { color: #2F7046; } .bbrow .bbc.warn { color: var(--rust); } .bbrow .bbc.nv { color: var(--ink-soft); font-weight: 500; }
+  .bbrow .bbwarn { grid-column: 2 / -1; font-size: 11.5px; color: var(--rust); line-height: 1.4; white-space: normal; }
+  @media (max-width: 600px) { #bbPv .bbrow .bbwarn { grid-column: 1 / -1; } }
+
+  /* gradi giorno */
+  .ddbox { background: var(--paper); color: var(--ink); border: 1px solid var(--paper-edge); border-radius: 14px; padding: 11px 14px; font-size: 13px; line-height: 1.55; margin: -6px 0 18px; box-shadow: 0 3px 14px var(--shadow); }
+  .keyline { background: color-mix(in srgb, var(--brass) 16%, var(--paper-soft)); border-radius: 12px; padding: 11px 13px; font-size: 15px; line-height: 1.45; margin-bottom: 12px; }
+  .keyline .kn { font-size: 12px; color: var(--ink-soft); }
+  .sh4 { font-family: var(--disp); font-weight: 600; font-size: 15px; margin: 16px 0 2px; }
+  .st.ss { min-width: 560px; }
+  .st.ss td small { display: block; font-size: 10.5px; color: var(--ink-soft); font-weight: 400; }
+  .st.ss tbody tr { cursor: default; }
+  .st.ss tbody tr:hover td { background: none; }
+  .st.ss tr.hl td { background: color-mix(in srgb, var(--brass) 12%, transparent); }
+
+  /* dispositivi: zona e misurato dal */
+  .mdevw { border-bottom: 1px solid var(--paper-edge); padding: 4px 0 8px; }
+  .mdevw:last-child { border-bottom: none; }
+  .mdev2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 8px; align-items: end; }
+  .mdev2 label { display: block; min-width: 0; }
+  .mdev2 label span { display: block; font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); margin: 2px 0 3px; }
+  .mdev2 select, .mdev2 input { padding: 8px 9px; border: 1px solid var(--paper-edge); border-radius: 10px; background: var(--field); color: var(--ink); font-size: 16px; width: 100%; min-width: 0; max-width: 100%; min-height: 40px; -webkit-appearance: none; appearance: none; }
+  .mdev2 small { grid-column: 1 / -1; font-size: 11px; color: var(--ink-soft); }
+  .mdevw.off .mdev2 { opacity: .55; }
+  .dbtns { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  @media (max-width: 440px) { .mdev { grid-template-columns: minmax(0, 1fr) 128px 40px; } }
+
+  /* consumi dell'anno */
+  .yin { display: grid; grid-template-columns: minmax(0, 1fr) 108px; gap: 8px; align-items: center; padding: 4px 0; }
+  .yin .nm { font-size: 13.5px; min-width: 0; }
+  .yin .nm small { display: block; font-size: 11.5px; color: var(--ink-soft); margin-top: 1px; }
+  .yin input { padding: 9px 11px; border: 1px solid var(--paper-edge); border-radius: 10px; background: var(--field); color: var(--ink); font-size: 16px; text-align: right; width: 100%; }
+  .yin input:focus { outline: none; border-color: var(--brass); }
 </style>
 </head>
 <body>
@@ -305,6 +376,9 @@
     <button id="billBtn"><span class="e">🧾</span><span><b>Carica le bollette</b><small>tutti i PDF in una volta</small></span></button>
     <button id="monBtn"><span class="e">🔌</span><span><b>Consumi del mese</b><small>i dispositivi</small></span></button>
   </div>
+
+  <!-- gli avvisi: le bollette che non tornano con l'inverter -->
+  <div id="alerts"></div>
 
   <div class="per" id="per"></div>
 
@@ -400,13 +474,38 @@
     <div class="sheet-body">
       <p class="orig">La categoria decide in quale fetta della torta finiscono i kWh.
         Un dispositivo spento con ⏸ resta nello storico ma non compare più fra i campi da riempire.
-        Quello che non misuri non va aggiunto: finisce in «Altro» da solo.</p>
+        Quello che non misuri non va aggiunto: finisce in «Altro» da solo.
+        <b>Zona</b>: i condizionatori del piano interrato hanno uno spicchio loro nella torta.
+        <b>Misurato dal</b>: prima di quel mese i suoi kWh stanno in «Altro e non misurato».</p>
       <div id="dList"></div>
-      <button class="btn-ghost" id="dAdd" type="button" style="margin-top:10px">＋ Aggiungi un dispositivo</button>
+      <div class="dbtns">
+        <button class="btn-ghost" id="dAdd" type="button">＋ Aggiungi un dispositivo</button>
+        <button class="btn-ghost" id="dYears" type="button">📅 Consumi annuali</button>
+      </div>
     </div>
     <div class="sheet-foot">
       <button class="btn-ghost" id="dCanc">Annulla</button>
       <button class="btn" id="dSave">Salva</button>
+    </div>
+  </div>
+</div>
+
+<!-- i consumi di un anno intero, per dispositivo -->
+<div class="modal" id="yModal" hidden>
+  <div class="sheet" style="max-width:560px">
+    <div class="sheet-head"><h2>Consumi dell'anno</h2><button class="x" id="yX">✕</button></div>
+    <div class="sheet-body">
+      <div class="f2">
+        <div class="fld"><label>Anno</label><select id="ySel"></select></div>
+      </div>
+      <p class="orig">Per gli anni in cui di un dispositivo conosci solo il totale. Se c'è, vale questo al posto
+        della somma dei mesi (nella vista Anno e in «Dal lancio»); i mesi restano per la vista Mese.
+        Un campo vuoto cancella il valore annuale.</p>
+      <div id="yList"></div>
+    </div>
+    <div class="sheet-foot">
+      <button class="btn-ghost" id="yCanc">Annulla</button>
+      <button class="btn" id="ySave">Salva</button>
     </div>
   </div>
 </div>
@@ -455,6 +554,7 @@
         <div class="fld"><label>kWh fatturati</label><input type="text" inputmode="decimal" id="bKwh"><span class="note">facoltativi</span></div>
         <div class="fld"><label>Fornitore</label><input type="text" id="bSup"><span class="note">facoltativo</span></div>
       </div>
+      <div class="chkbox nv" id="bChk"></div>
       <div class="fld"><label>Note <span class="opt">· facoltative</span></label><input type="text" id="bNotes" placeholder="Es. conguaglio"></div>
     </div>
     <div class="sheet-foot">
@@ -472,6 +572,6 @@
 <!-- il numero dopo "?v=" cambia a ogni aggiornamento: costringe il browser
      a prendere lo script nuovo invece di quello che ha in memoria, che con
      la pagina nuova non va d'accordo -->
-<script src="energia.js?v=15"></script>
+<script src="energia.js?v=16"></script>
 </body>
 </html>
